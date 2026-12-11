@@ -21,7 +21,8 @@ func (sch *Schema) validate(v any, regexpEngine RegexpEngine, meta *Schema, reso
 		v:            v,
 		vloc:         make([]string, 0, 8),
 		sch:          sch,
-		scp:          &scope{sch, "", 0, nil},
+		run:          newRun(sch),
+		depth:        0,
 		uneval:       unevalFrom(v, sch, false),
 		errors:       nil,
 		boolResult:   false,
@@ -54,7 +55,8 @@ type validator struct {
 	v            any
 	vloc         []string
 	sch          *Schema
-	scp          *scope
+	run          *run // scope stack shared by every validator of one Validate call
+	depth        int  // index of this validator's scope in run.scopes
 	uneval       *uneval
 	errors       []*ValidationError
 	boolResult   bool // is interested to know valid or not (but not actuall error)
@@ -81,11 +83,11 @@ func (vd *validator) validate() (*uneval, error) {
 	}
 
 	// check cycle --
-	if scp := vd.scp.checkCycle(); scp != nil {
+	if scp := vd.run.checkCycle(vd.depth); scp >= 0 {
 		return nil, vd.error(&kind.RefCycle{
 			URL:              s.Location,
-			KeywordLocation1: vd.scp.kwLoc(),
-			KeywordLocation2: scp.kwLoc(),
+			KeywordLocation1: vd.run.kwLoc(vd.depth),
+			KeywordLocation2: vd.run.kwLoc(scp),
 		})
 	}
 
@@ -174,8 +176,8 @@ func (vd *validator) validate() (*uneval, error) {
 		}
 		vd.condValidate()
 
-		for _, ext := range s.Extensions {
-			ext.Validate(&ValidatorContext{vd}, v)
+		if len(s.Extensions) > 0 {
+			vd.extValidate(v)
 		}
 
 		if s.DraftVersion >= 2019 {
@@ -193,6 +195,18 @@ func (vd *validator) validate() (*uneval, error) {
 		verr.Causes = vd.errors
 		return nil, verr
 	}
+}
+
+// extValidate runs schema extensions against a heap copy of the validator, so
+// that the validator itself never escapes and can live on the stack.
+func (vd *validator) extValidate(v any) {
+	h := new(validator)
+	*h = *vd
+	ctx := &ValidatorContext{h}
+	for _, ext := range h.sch.Extensions {
+		ext.Validate(ctx, v)
+	}
+	vd.errors = h.errors
 }
 
 func (vd *validator) objValidate(obj map[string]any) {
@@ -263,6 +277,11 @@ func (vd *validator) objValidate(obj map[string]any) {
 			switch additional := s.AdditionalProperties.(type) {
 			case bool:
 				if !additional {
+					if vd.boolResult {
+						// the error discards the names, so the first one decides the result.
+						vd.addError(&kind.AdditionalProperties{Properties: []string{pname}})
+						return
+					}
 					additionalPros = append(additionalPros, pname)
 				}
 			case *Schema:
@@ -275,6 +294,8 @@ func (vd *validator) objValidate(obj map[string]any) {
 		}
 	}
 	if len(additionalPros) > 0 {
+		// obj is a map, so sort the names to give the same message on every run.
+		slices.Sort(additionalPros)
 		vd.addError(&kind.AdditionalProperties{Properties: additionalPros})
 	}
 
@@ -466,13 +487,17 @@ func (vd *validator) strValidate(str string) {
 	var err error
 
 	// contentEncoding --
-	decoded := []byte(str)
+	var decoded []byte
 	if s.ContentEncoding != nil {
 		decoded, err = s.ContentEncoding.Decode(str)
 		if err != nil {
 			decoded = nil
 			vd.addError(&kind.ContentEncoding{Want: s.ContentEncoding.Name, Err: err})
 		}
+	}
+
+	if s.ContentEncoding == nil && s.ContentMediaType != nil {
+		decoded = []byte(str)
 	}
 
 	var deserialized *any
@@ -642,7 +667,9 @@ func (vd *validator) unevalValidate() {
 				vd.addErr(vd.validateVal(s.UnevaluatedProperties, pvalue, pname))
 			}
 		}
-		vd.uneval.props = nil
+		if vd.uneval.props != nil {
+			vd.uneval.props = nil
+		}
 	}
 
 	// unevaluatedItems
@@ -650,20 +677,23 @@ func (vd *validator) unevalValidate() {
 		for i := range vd.uneval.items {
 			vd.addErr(vd.validateVal(s.UnevaluatedItems, arr[i], strconv.Itoa(i)))
 		}
-		vd.uneval.items = nil
+		if vd.uneval.items != nil {
+			vd.uneval.items = nil
+		}
 	}
 }
 
 // validation helpers --
 
 func (vd *validator) validateSelf(sch *Schema, refKw string, boolResult bool) error {
-	scp := vd.scp.child(sch, refKw, vd.scp.vid)
+	depth := vd.run.push(vd.depth, sch, refKw, vd.run.scopes[vd.depth].vid)
 	uneval := unevalFrom(vd.v, sch, !vd.uneval.isEmpty())
 	subvd := validator{
 		v:            vd.v,
 		vloc:         vd.vloc,
 		sch:          sch,
-		scp:          scp,
+		run:          vd.run,
+		depth:        depth,
 		uneval:       uneval,
 		errors:       nil,
 		boolResult:   vd.boolResult || boolResult,
@@ -683,13 +713,14 @@ func (vd *validator) validateSelf(sch *Schema, refKw string, boolResult bool) er
 
 func (vd *validator) validateVal(sch *Schema, v any, vtok string) error {
 	vloc := append(vd.vloc, vtok)
-	scp := vd.scp.child(sch, "", vd.scp.vid+1)
+	depth := vd.run.push(vd.depth, sch, "", vd.run.scopes[vd.depth].vid+1)
 	uneval := unevalFrom(v, sch, false)
 	subvd := validator{
 		v:            v,
 		vloc:         vloc,
 		sch:          sch,
-		scp:          scp,
+		run:          vd.run,
+		depth:        depth,
 		uneval:       uneval,
 		errors:       nil,
 		boolResult:   vd.boolResult,
@@ -706,13 +737,14 @@ func (vd *validator) validateVal(sch *Schema, v any, vtok string) error {
 
 func (vd *validator) validateValue(sch *Schema, v any, vpath []string) error {
 	vloc := append(vd.vloc, vpath...)
-	scp := vd.scp.child(sch, "", vd.scp.vid+1)
+	depth := vd.run.push(vd.depth, sch, "", vd.run.scopes[vd.depth].vid+1)
 	uneval := unevalFrom(v, sch, false)
 	subvd := validator{
 		v:            v,
 		vloc:         vloc,
 		sch:          sch,
-		scp:          scp,
+		run:          vd.run,
+		depth:        depth,
 		uneval:       uneval,
 		errors:       nil,
 		boolResult:   vd.boolResult,
@@ -768,24 +800,20 @@ func (vd *validator) validateRef(sch *Schema, kw string) error {
 
 func (vd *validator) resolveRecursiveAnchor(fallback *Schema) *Schema {
 	sch := fallback
-	scp := vd.scp
-	for scp != nil {
-		if scp.sch.resource.RecursiveAnchor {
+	for i := vd.depth; i >= 0; i-- {
+		if scp := &vd.run.scopes[i]; scp.sch.resource.RecursiveAnchor {
 			sch = scp.sch
 		}
-		scp = scp.parent
 	}
 	return sch
 }
 
 func (vd *validator) resolveDynamicAnchor(name string, fallback *Schema) *Schema {
 	sch := fallback
-	scp := vd.scp
-	for scp != nil {
-		if dsch, ok := scp.sch.resource.dynamicAnchors[name]; ok {
+	for i := vd.depth; i >= 0; i-- {
+		if dsch, ok := vd.run.scopes[i].sch.resource.dynamicAnchors[name]; ok {
 			sch = dsch
 		}
-		scp = scp.parent
 	}
 	return sch
 }
@@ -873,39 +901,63 @@ type scope struct {
 	// if two scopes validate same value, they will have
 	// same vid
 	vid int
-
-	parent *scope
 }
 
-func (sc *scope) child(sch *Schema, refKeyword string, vid int) *scope {
-	return &scope{sch, refKeyword, vid, sc}
+// run holds the scope stack of one Validate call. A scope's parent is the entry
+// below it, so no scope is allocated per validated value.
+type run struct {
+	scopes []scope
+	inline [4]scope // the first scopes, so a shallow validation allocates no stack
 }
 
-func (sc *scope) checkCycle() *scope {
-	scp := sc.parent
-	for scp != nil {
+func newRun(sch *Schema) *run {
+	r := &run{}
+	r.inline[0] = scope{sch, "", 0}
+	r.scopes = r.inline[:1]
+	return r
+}
+
+// fork returns a validator for a branch that an extension starts. The branch gets its own copy of the active
+// scopes, so it cannot replace a scope that is still in use, and branches can run at the same time.
+func (vd *validator) fork() *validator {
+	f := *vd
+	f.vloc = slices.Clip(vd.vloc) // a branch that extends the location copies it, not the shared array
+	f.run = &run{scopes: slices.Clone(vd.run.scopes[:vd.depth+1])}
+	return &f
+}
+
+// push places a scope above parent, dropping whatever a finished sibling left there,
+// and returns its index.
+func (r *run) push(parent int, sch *Schema, refKeyword string, vid int) int {
+	r.scopes = append(r.scopes[:parent+1], scope{sch, refKeyword, vid})
+	return parent + 1
+}
+
+func (r *run) checkCycle(depth int) int {
+	sc := &r.scopes[depth]
+	for i := depth - 1; i >= 0; i-- {
+		scp := &r.scopes[i]
 		if scp.vid != sc.vid {
 			break
 		}
 		if scp.sch == sc.sch {
-			return scp
+			return i
 		}
-		scp = scp.parent
 	}
-	return nil
+	return -1
 }
 
-func (sc *scope) kwLoc() string {
+func (r *run) kwLoc(depth int) string {
 	var loc string
-	for sc.parent != nil {
+	for i := depth; i > 0; i-- {
+		sc := &r.scopes[i]
 		if sc.refKeyword != "" {
 			loc = fmt.Sprintf("/%s%s", escape(sc.refKeyword), loc)
 		} else {
 			cur := sc.sch.Location
-			parent := sc.parent.sch.Location
+			parent := r.scopes[i-1].sch.Location
 			loc = fmt.Sprintf("%s%s", cur[len(parent):], loc)
 		}
-		sc = sc.parent
 	}
 	return loc
 }
@@ -917,25 +969,29 @@ type uneval struct {
 	items map[int]struct{}
 }
 
+// emptyUneval is shared by every validator that tracks nothing. It is never written to.
+var emptyUneval = &uneval{}
+
 func unevalFrom(v any, sch *Schema, callerNeeds bool) *uneval {
-	uneval := &uneval{}
 	switch v := v.(type) {
 	case map[string]any:
 		if !sch.allPropsEvaluated && (callerNeeds || sch.UnevaluatedProperties != nil) {
-			uneval.props = map[string]struct{}{}
+			uneval := &uneval{props: make(map[string]struct{}, len(v))}
 			for k := range v {
 				uneval.props[k] = struct{}{}
 			}
+			return uneval
 		}
 	case []any:
 		if !sch.allItemsEvaluated && (callerNeeds || sch.UnevaluatedItems != nil) && sch.numItemsEvaluated < len(v) {
-			uneval.items = map[int]struct{}{}
+			uneval := &uneval{items: map[int]struct{}{}}
 			for i := sch.numItemsEvaluated; i < len(v); i++ {
 				uneval.items[i] = struct{}{}
 			}
+			return uneval
 		}
 	}
-	return uneval
+	return emptyUneval
 }
 
 func (ue *uneval) merge(other *uneval) {

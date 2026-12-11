@@ -22,7 +22,7 @@ func TestDebug(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer file.Close()
+	defer func() { _ = file.Close() }()
 	dec := json.NewDecoder(file)
 	dec.UseNumber()
 	if err := dec.Decode(&test); err != nil {
