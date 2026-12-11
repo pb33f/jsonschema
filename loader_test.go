@@ -26,3 +26,20 @@ func TestUnmarshalJSON(t *testing.T) {
 		}
 	}
 }
+
+func TestIsMeta(t *testing.T) {
+	tests := []struct {
+		url  string
+		meta bool
+	}{
+		{"http://json-schema.org/draft-07/schema", true},
+		{"https://json-schema.org/draft/2020-12/schema", true},
+		{"https://json-schema.org/draft-99/schema", false},
+		{"https://example.com/schema.json", false},
+	}
+	for _, test := range tests {
+		if got := isMeta(test.url); got != test.meta {
+			t.Errorf("isMeta(%q) = %v, want %v", test.url, got, test.meta)
+		}
+	}
+}

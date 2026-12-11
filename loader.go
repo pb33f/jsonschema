@@ -34,7 +34,7 @@ func (l FileLoader) Load(url string) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	return UnmarshalJSON(f)
 }
 
@@ -106,7 +106,7 @@ func isMeta(url string) bool {
 		return true
 	}
 	if f != nil {
-		f.Close()
+		_ = f.Close()
 		return true
 	}
 	return false
@@ -120,7 +120,7 @@ func loadMeta(url string) (any, error) {
 	if f == nil {
 		return nil, nil
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	return UnmarshalJSON(f)
 }
 
