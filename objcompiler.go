@@ -122,6 +122,7 @@ func (c *objCompiler) compileDraft4(s *Schema) error {
 					return &InvalidRegexError{c.up.format("patternProperties"), pname, err}
 				}
 				s.PatternProperties[re] = sch
+				s.patternProps = append(s.patternProps, patternProp{re, sch})
 			}
 		}
 		s.AdditionalProperties = c.enqueueAdditional("additionalProperties")
