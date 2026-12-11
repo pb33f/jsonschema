@@ -299,6 +299,8 @@ func (vd *validator) objValidate(obj map[string]any) {
 		}
 	}
 	if len(additionalPros) > 0 {
+		// obj is a map, so sort the names to give the same message on every run.
+		slices.Sort(additionalPros)
 		vd.addError(&kind.AdditionalProperties{Properties: additionalPros})
 	}
 
