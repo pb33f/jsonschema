@@ -21,7 +21,7 @@ func (sch *Schema) validate(v any, regexpEngine RegexpEngine, meta *Schema, reso
 		v:            v,
 		vloc:         make([]string, 0, 8),
 		sch:          sch,
-		run:          &run{scopes: append(make([]scope, 0, 32), scope{sch, "", 0})},
+		run:          newRun(sch),
 		depth:        0,
 		uneval:       unevalFrom(v, sch, false),
 		errors:       nil,
@@ -265,20 +265,10 @@ func (vd *validator) objValidate(obj map[string]any) {
 		}
 
 		// patternProperties --
-		// patternProps is the compiled copy of PatternProperties; a caller that edits the map keeps the map path.
-		if len(s.patternProps) == len(s.PatternProperties) {
-			for i := range s.patternProps {
-				if s.patternProps[i].re.MatchString(pname) {
-					evaluated = true
-					vd.addErr(vd.validateVal(s.patternProps[i].sch, pvalue, pname))
-				}
-			}
-		} else {
-			for regex, sch := range s.PatternProperties {
-				if regex.MatchString(pname) {
-					evaluated = true
-					vd.addErr(vd.validateVal(sch, pvalue, pname))
-				}
+		for regex, sch := range s.PatternProperties {
+			if regex.MatchString(pname) {
+				evaluated = true
+				vd.addErr(vd.validateVal(sch, pvalue, pname))
 			}
 		}
 
@@ -287,6 +277,11 @@ func (vd *validator) objValidate(obj map[string]any) {
 			switch additional := s.AdditionalProperties.(type) {
 			case bool:
 				if !additional {
+					if vd.boolResult {
+						// the error discards the names, so the first one decides the result.
+						vd.addError(&kind.AdditionalProperties{Properties: []string{pname}})
+						return
+					}
 					additionalPros = append(additionalPros, pname)
 				}
 			case *Schema:
@@ -912,6 +907,23 @@ type scope struct {
 // below it, so no scope is allocated per validated value.
 type run struct {
 	scopes []scope
+	inline [4]scope // the first scopes, so a shallow validation allocates no stack
+}
+
+func newRun(sch *Schema) *run {
+	r := &run{}
+	r.inline[0] = scope{sch, "", 0}
+	r.scopes = r.inline[:1]
+	return r
+}
+
+// fork returns a validator for a branch that an extension starts. The branch gets its own copy of the active
+// scopes, so it cannot replace a scope that is still in use, and branches can run at the same time.
+func (vd *validator) fork() *validator {
+	f := *vd
+	f.vloc = slices.Clip(vd.vloc) // a branch that extends the location copies it, not the shared array
+	f.run = &run{scopes: slices.Clone(vd.run.scopes[:vd.depth+1])}
+	return &f
 }
 
 // push places a scope above parent, dropping whatever a finished sibling left there,

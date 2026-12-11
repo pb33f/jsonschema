@@ -64,7 +64,6 @@ type Schema struct {
 	PropertyNames         *Schema
 	Properties            map[string]*Schema
 	PatternProperties     map[Regexp]*Schema
-	patternProps          []patternProp  // PatternProperties in compile order, iterated without a map iterator
 	AdditionalProperties  any            // nil or bool or *Schema
 	Dependencies          map[string]any // value is []string or *Schema
 	DependentRequired     map[string][]string
@@ -279,10 +278,4 @@ type DynamicRef struct {
 
 func newSchema(up urlPtr) *Schema {
 	return &Schema{up: up, Location: up.String()}
-}
-
-// patternProp is one compiled patternProperties entry.
-type patternProp struct {
-	re  Regexp
-	sch *Schema
 }
