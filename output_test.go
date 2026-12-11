@@ -25,7 +25,7 @@ func testOutputDir(t *testing.T, suite, dir string, draft *jsonschema.Draft) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	outputSchema, err := jsonschema.UnmarshalJSON(f)
 	if err != nil {
 		t.Fatal(err)
@@ -58,7 +58,7 @@ func testOutputDir(t *testing.T, suite, dir string, draft *jsonschema.Draft) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer f.Close()
+		defer func() { _ = f.Close() }()
 		dec := json.NewDecoder(f)
 		dec.UseNumber()
 		if err := dec.Decode(&groups); err != nil {
