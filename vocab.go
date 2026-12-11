@@ -60,13 +60,14 @@ func (ctx *ValidatorContext) ValueLocation() []string {
 
 // Validate validates v with sch. vpath gives path of v from current context value.
 func (ctx *ValidatorContext) Validate(sch *Schema, v any, vpath []string) error {
+	vd := ctx.vd.fork()
 	switch len(vpath) {
 	case 0:
-		return ctx.vd.validateSelf(sch, "", false)
+		return vd.validateSelf(sch, "", false)
 	case 1:
-		return ctx.vd.validateVal(sch, v, vpath[0])
+		return vd.validateVal(sch, v, vpath[0])
 	default:
-		return ctx.vd.validateValue(sch, v, vpath)
+		return vd.validateValue(sch, v, vpath)
 	}
 }
 
