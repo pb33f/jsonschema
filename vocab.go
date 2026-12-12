@@ -1,5 +1,10 @@
 package jsonschema
 
+import (
+	"slices"
+	"sync"
+)
+
 // CompilerContext provides helpers for
 // compiling a [Vocabulary].
 type CompilerContext struct {
@@ -47,47 +52,73 @@ type SchemaExt interface {
 	Validate(ctx *ValidatorContext, v any)
 }
 
-// ValidatorContext provides helpers for
-// validating with [SchemaExt].
+// ValidatorContext provides helpers for [SchemaExt]. Use the supplied pointer
+// without copying it. Concurrent checks must finish before the extension returns.
 type ValidatorContext struct {
-	vd *validator
+	vd validator
+	mu sync.Mutex // protects errors and evaluation annotations shared by extension checks
 }
 
-// ValueLocation returns location of value as jsonpath token array.
+// ValueLocation returns location of value as read-only JSON path tokens.
 func (ctx *ValidatorContext) ValueLocation() []string {
 	return ctx.vd.vloc
 }
 
 // Validate validates v with sch. vpath gives path of v from current context value.
 func (ctx *ValidatorContext) Validate(sch *Schema, v any, vpath []string) error {
-	vd := ctx.vd.fork()
-	switch len(vpath) {
-	case 0:
-		return vd.validateSelf(sch, "", false)
-	case 1:
-		return vd.validateVal(sch, v, vpath[0])
-	default:
-		return vd.validateValue(sch, v, vpath)
+	vd := &ctx.vd
+	vid := vd.stack.current().vid
+	sameValue := len(vpath) == 0
+	if sameValue {
+		v = vd.v
+	} else {
+		vid++
 	}
+	// A sibling may append its own path or report errors while this branch runs.
+	loc := append(slices.Clip(vd.vloc), vpath...)
+	stack := newStack(sch, vid, &vd.stack)
+	track := false
+	if sameValue && vd.uneval != emptyUneval {
+		ctx.mu.Lock()
+		track = !vd.uneval.isEmpty()
+		ctx.mu.Unlock()
+	}
+	child := vd.child(sch, v, loc, stack, track)
+	child.handleMeta()
+	uneval, err := child.validate()
+	if err == nil && track {
+		ctx.mu.Lock()
+		vd.uneval.merge(uneval)
+		ctx.mu.Unlock()
+	}
+	return err
 }
 
 // EvaluatedProp marks given property of current object as evaluated.
 func (ctx *ValidatorContext) EvaluatedProp(pname string) {
+	ctx.mu.Lock()
+	defer ctx.mu.Unlock()
 	delete(ctx.vd.uneval.props, pname)
 }
 
 // EvaluatedItem marks items at given index of current array as evaluated.
 func (ctx *ValidatorContext) EvaluatedItem(index int) {
+	ctx.mu.Lock()
+	defer ctx.mu.Unlock()
 	delete(ctx.vd.uneval.items, index)
 }
 
 // AddError reports validation-error of given kind.
 func (ctx *ValidatorContext) AddError(k ErrorKind) {
+	ctx.mu.Lock()
+	defer ctx.mu.Unlock()
 	ctx.vd.addError(k)
 }
 
 // AddErrors reports validation-errors of given kind.
 func (ctx *ValidatorContext) AddErrors(errors []*ValidationError, k ErrorKind) {
+	ctx.mu.Lock()
+	defer ctx.mu.Unlock()
 	ctx.vd.addErrors(errors, k)
 }
 
@@ -96,6 +127,8 @@ func (ctx *ValidatorContext) AddErrors(errors []*ValidationError, k ErrorKind) {
 //
 // NOTE that err must be of type *ValidationError.
 func (ctx *ValidatorContext) AddErr(err error) {
+	ctx.mu.Lock()
+	defer ctx.mu.Unlock()
 	ctx.vd.addErr(err)
 }
 

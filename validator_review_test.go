@@ -52,6 +52,9 @@ func TestValidate_ParentContextKeepsChildScope(t *testing.T) {
 	child := compileForTest(t, `{"minLength": 0}`)
 	sibling := compileForTest(t, `{"type": "string"}`)
 
+	// Extension schemas can have unrelated resource locations.
+	root.Location = "https://example.com/longer/root/schema.json"
+	child.Location = "urn:child"
 	var parentCtx *jsonschema.ValidatorContext
 	var childErr error
 	entries := 0
@@ -116,6 +119,52 @@ func TestValidate_ExtensionChecksRunConcurrently(t *testing.T) {
 	err := root.Validate("abcdef")
 	if err == nil || !strings.Contains(err.Error(), "maxLength") {
 		t.Fatalf("want a maxLength error, got %v", err)
+	}
+}
+
+func TestValidate_CollectErrorsWhileCheckingAnotherProperty(t *testing.T) {
+	root := compileForTest(t, `{"type":"object"}`)
+	str := compileForTest(t, `{"type":"string"}`)
+	root.Extensions = []jsonschema.SchemaExt{extFunc(func(ctx *jsonschema.ValidatorContext, v any) {
+		obj := v.(map[string]any)
+		first := ctx.Validate(str, obj["first"], []string{"first"})
+		done := make(chan error)
+		go func() {
+			done <- ctx.Validate(str, obj["second"], []string{"second"})
+		}()
+		if first != nil {
+			ctx.AddErr(first)
+		}
+		if second := <-done; second != nil {
+			ctx.AddErr(second)
+		}
+	})}
+
+	err := root.Validate(map[string]any{"first": 1, "second": "valid"})
+	if err == nil || !strings.Contains(err.Error(), "/first") {
+		t.Fatalf("expected an error on /first, got %v", err)
+	}
+}
+
+func TestValidate_ConcurrentExtensionAnnotations(t *testing.T) {
+	root := compileForTest(t, `{"unevaluatedProperties":false}`)
+	a := compileForTest(t, `{"properties":{"a":true}}`)
+	b := compileForTest(t, `{"properties":{"b":true}}`)
+	root.Extensions = []jsonschema.SchemaExt{extFunc(func(ctx *jsonschema.ValidatorContext, v any) {
+		done := make(chan error)
+		go func() { done <- ctx.Validate(a, v, nil) }()
+		if err := ctx.Validate(b, v, nil); err != nil {
+			ctx.AddErr(err)
+		}
+		if err := <-done; err != nil {
+			ctx.AddErr(err)
+		}
+	})}
+	if err := root.Validate(map[string]any{"a": 1, "b": 2}); err != nil {
+		t.Fatal(err)
+	}
+	if err := root.Validate(map[string]any{"a": 1, "b": 2, "extra": 3}); err == nil {
+		t.Fatal("an unevaluated property passed validation")
 	}
 }
 
