@@ -6,6 +6,7 @@ import (
 	"math/big"
 	"slices"
 	"strconv"
+	"strings"
 	"unicode/utf8"
 
 	"github.com/pb33f/jsonschema/v6/kind"
@@ -21,8 +22,7 @@ func (sch *Schema) validate(v any, regexpEngine RegexpEngine, meta *Schema, reso
 		v:            v,
 		vloc:         make([]string, 0, 8),
 		sch:          sch,
-		run:          newRun(sch),
-		depth:        0,
+		stack:        newStack(sch, 0, nil),
 		uneval:       unevalFrom(v, sch, false),
 		errors:       nil,
 		boolResult:   false,
@@ -55,8 +55,7 @@ type validator struct {
 	v            any
 	vloc         []string
 	sch          *Schema
-	run          *run // scope stack shared by every validator of one Validate call
-	depth        int  // index of this validator's scope in run.scopes
+	stack        scopeStack
 	uneval       *uneval
 	errors       []*ValidationError
 	boolResult   bool // is interested to know valid or not (but not actuall error)
@@ -83,11 +82,11 @@ func (vd *validator) validate() (*uneval, error) {
 	}
 
 	// check cycle --
-	if scp := vd.run.checkCycle(vd.depth); scp >= 0 {
+	if scp := vd.stack.checkCycle(); scp.run != nil {
 		return nil, vd.error(&kind.RefCycle{
 			URL:              s.Location,
-			KeywordLocation1: vd.run.kwLoc(vd.depth),
-			KeywordLocation2: vd.run.kwLoc(scp),
+			KeywordLocation1: vd.stack.kwLoc(),
+			KeywordLocation2: scp.kwLoc(),
 		})
 	}
 
@@ -200,13 +199,11 @@ func (vd *validator) validate() (*uneval, error) {
 // extValidate runs schema extensions against a heap copy of the validator, so
 // that the validator itself never escapes and can live on the stack.
 func (vd *validator) extValidate(v any) {
-	h := new(validator)
-	*h = *vd
-	ctx := &ValidatorContext{h}
-	for _, ext := range h.sch.Extensions {
+	ctx := &ValidatorContext{vd: *vd}
+	for _, ext := range vd.sch.Extensions {
 		ext.Validate(ctx, v)
 	}
-	vd.errors = h.errors
+	vd.errors = ctx.vd.errors
 }
 
 func (vd *validator) objValidate(obj map[string]any) {
@@ -685,24 +682,26 @@ func (vd *validator) unevalValidate() {
 
 // validation helpers --
 
-func (vd *validator) validateSelf(sch *Schema, refKw string, boolResult bool) error {
-	depth := vd.run.push(vd.depth, sch, refKw, vd.run.scopes[vd.depth].vid)
-	uneval := unevalFrom(vd.v, sch, !vd.uneval.isEmpty())
-	subvd := validator{
-		v:            vd.v,
-		vloc:         vd.vloc,
+func (vd *validator) child(sch *Schema, v any, vloc []string, stack scopeStack, callerNeeds bool) validator {
+	return validator{
+		v:            v,
+		vloc:         vloc,
 		sch:          sch,
-		run:          vd.run,
-		depth:        depth,
-		uneval:       uneval,
-		errors:       nil,
-		boolResult:   vd.boolResult || boolResult,
+		stack:        stack,
+		uneval:       unevalFrom(v, sch, callerNeeds),
+		boolResult:   vd.boolResult,
 		regexpEngine: vd.regexpEngine,
 		meta:         vd.meta,
 		resources:    vd.resources,
 		assertVocabs: vd.assertVocabs,
 		vocabularies: vd.vocabularies,
 	}
+}
+
+func (vd *validator) validateSelf(sch *Schema, refKw string, boolResult bool) error {
+	stack := vd.stack.push(sch, refKw, vd.stack.current().vid)
+	subvd := vd.child(sch, vd.v, vd.vloc, stack, !vd.uneval.isEmpty())
+	subvd.boolResult = vd.boolResult || boolResult
 	subvd.handleMeta()
 	uneval, err := subvd.validate()
 	if err == nil {
@@ -712,48 +711,8 @@ func (vd *validator) validateSelf(sch *Schema, refKw string, boolResult bool) er
 }
 
 func (vd *validator) validateVal(sch *Schema, v any, vtok string) error {
-	vloc := append(vd.vloc, vtok)
-	depth := vd.run.push(vd.depth, sch, "", vd.run.scopes[vd.depth].vid+1)
-	uneval := unevalFrom(v, sch, false)
-	subvd := validator{
-		v:            v,
-		vloc:         vloc,
-		sch:          sch,
-		run:          vd.run,
-		depth:        depth,
-		uneval:       uneval,
-		errors:       nil,
-		boolResult:   vd.boolResult,
-		regexpEngine: vd.regexpEngine,
-		meta:         vd.meta,
-		resources:    vd.resources,
-		assertVocabs: vd.assertVocabs,
-		vocabularies: vd.vocabularies,
-	}
-	subvd.handleMeta()
-	_, err := subvd.validate()
-	return err
-}
-
-func (vd *validator) validateValue(sch *Schema, v any, vpath []string) error {
-	vloc := append(vd.vloc, vpath...)
-	depth := vd.run.push(vd.depth, sch, "", vd.run.scopes[vd.depth].vid+1)
-	uneval := unevalFrom(v, sch, false)
-	subvd := validator{
-		v:            v,
-		vloc:         vloc,
-		sch:          sch,
-		run:          vd.run,
-		depth:        depth,
-		uneval:       uneval,
-		errors:       nil,
-		boolResult:   vd.boolResult,
-		regexpEngine: vd.regexpEngine,
-		meta:         vd.meta,
-		resources:    vd.resources,
-		assertVocabs: vd.assertVocabs,
-		vocabularies: vd.vocabularies,
-	}
+	stack := vd.stack.push(sch, "", vd.stack.current().vid+1)
+	subvd := vd.child(sch, v, append(vd.vloc, vtok), stack, false)
 	subvd.handleMeta()
 	_, err := subvd.validate()
 	return err
@@ -800,8 +759,8 @@ func (vd *validator) validateRef(sch *Schema, kw string) error {
 
 func (vd *validator) resolveRecursiveAnchor(fallback *Schema) *Schema {
 	sch := fallback
-	for i := vd.depth; i >= 0; i-- {
-		if scp := &vd.run.scopes[i]; scp.sch.resource.RecursiveAnchor {
+	for s := vd.stack; s.run != nil; s = s.parent() {
+		if scp := s.current(); scp.sch.resource.RecursiveAnchor {
 			sch = scp.sch
 		}
 	}
@@ -810,8 +769,8 @@ func (vd *validator) resolveRecursiveAnchor(fallback *Schema) *Schema {
 
 func (vd *validator) resolveDynamicAnchor(name string, fallback *Schema) *Schema {
 	sch := fallback
-	for i := vd.depth; i >= 0; i-- {
-		if dsch, ok := vd.run.scopes[i].sch.resource.dynamicAnchors[name]; ok {
+	for s := vd.stack; s.run != nil; s = s.parent() {
+		if dsch, ok := s.current().sch.resource.dynamicAnchors[name]; ok {
 			sch = dsch
 		}
 	}
@@ -903,61 +862,74 @@ type scope struct {
 	vid int
 }
 
-// run holds the scope stack of one Validate call. A scope's parent is the entry
-// below it, so no scope is allocated per validated value.
+// A branch reuses slots for siblings. An extension can start concurrent branches,
+// so each owns its writable slots and links to the caller's read-only stack.
 type run struct {
 	scopes []scope
-	inline [4]scope // the first scopes, so a shallow validation allocates no stack
+	inline [4]scope
+	outer  *scopeStack
 }
 
-func newRun(sch *Schema) *run {
-	r := &run{}
-	r.inline[0] = scope{sch, "", 0}
+type scopeStack struct {
+	run   *run
+	depth int
+}
+
+func newStack(sch *Schema, vid int, outer *scopeStack) scopeStack {
+	r := &run{outer: outer}
+	r.inline[0] = scope{sch: sch, vid: vid}
 	r.scopes = r.inline[:1]
-	return r
+	return scopeStack{run: r}
 }
 
-// fork returns a validator for a branch that an extension starts. The branch gets its own copy of the active
-// scopes, so it cannot replace a scope that is still in use, and branches can run at the same time.
-func (vd *validator) fork() *validator {
-	f := *vd
-	f.vloc = slices.Clip(vd.vloc) // a branch that extends the location copies it, not the shared array
-	f.run = &run{scopes: slices.Clone(vd.run.scopes[:vd.depth+1])}
-	return &f
+func (s scopeStack) current() *scope {
+	return &s.run.scopes[s.depth]
 }
 
-// push places a scope above parent, dropping whatever a finished sibling left there,
-// and returns its index.
-func (r *run) push(parent int, sch *Schema, refKeyword string, vid int) int {
-	r.scopes = append(r.scopes[:parent+1], scope{sch, refKeyword, vid})
-	return parent + 1
+func (s scopeStack) push(sch *Schema, refKeyword string, vid int) scopeStack {
+	s.depth++
+	s.run.scopes = append(s.run.scopes[:s.depth], scope{sch, refKeyword, vid})
+	return s
 }
 
-func (r *run) checkCycle(depth int) int {
-	sc := &r.scopes[depth]
-	for i := depth - 1; i >= 0; i-- {
-		scp := &r.scopes[i]
-		if scp.vid != sc.vid {
+func (s scopeStack) parent() scopeStack {
+	if s.depth > 0 {
+		s.depth--
+		return s
+	}
+	if s.run.outer != nil {
+		return *s.run.outer
+	}
+	return scopeStack{}
+}
+
+func (s scopeStack) checkCycle() scopeStack {
+	sc := s.current()
+	for p := s.parent(); p.run != nil; p = p.parent() {
+		parent := p.current()
+		if parent.vid != sc.vid {
 			break
 		}
-		if scp.sch == sc.sch {
-			return i
+		if parent.sch == sc.sch {
+			return p
 		}
 	}
-	return -1
+	return scopeStack{}
 }
 
-func (r *run) kwLoc(depth int) string {
+func (s scopeStack) kwLoc() string {
 	var loc string
-	for i := depth; i > 0; i-- {
-		sc := &r.scopes[i]
+	for p := s.parent(); p.run != nil; p = p.parent() {
+		sc := s.current()
 		if sc.refKeyword != "" {
 			loc = fmt.Sprintf("/%s%s", escape(sc.refKeyword), loc)
 		} else {
-			cur := sc.sch.Location
-			parent := r.scopes[i-1].sch.Location
-			loc = fmt.Sprintf("%s%s", cur[len(parent):], loc)
+			// An extension may enter a separately compiled schema.
+			if suffix, ok := strings.CutPrefix(sc.sch.Location, p.current().sch.Location); ok {
+				loc = suffix + loc
+			}
 		}
+		s = p
 	}
 	return loc
 }

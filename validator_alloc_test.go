@@ -9,7 +9,7 @@ import (
 	"github.com/pb33f/jsonschema/v6"
 )
 
-func compileForTest(t *testing.T, schema string) *jsonschema.Schema {
+func compileForTest(t testing.TB, schema string) *jsonschema.Schema {
 	t.Helper()
 	doc, err := jsonschema.UnmarshalJSON(strings.NewReader(schema))
 	if err != nil {
