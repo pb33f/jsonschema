@@ -67,7 +67,7 @@ func (ctx *ValidatorContext) ValueLocation() []string {
 // Validate validates v with sch. vpath gives path of v from current context value.
 func (ctx *ValidatorContext) Validate(sch *Schema, v any, vpath []string) error {
 	vd := &ctx.vd
-	vid := vd.stack.current().vid
+	vid := vd.scp.vid
 	sameValue := len(vpath) == 0
 	if sameValue {
 		v = vd.v
@@ -76,14 +76,15 @@ func (ctx *ValidatorContext) Validate(sch *Schema, v any, vpath []string) error 
 	}
 	// A sibling may append its own path or report errors while this branch runs.
 	loc := append(slices.Clip(vd.vloc), vpath...)
-	stack := newStack(sch, vid, &vd.stack)
+	// Concurrent checks share their ancestors but must own their child scopes.
+	scp := &scope{sch: sch, vid: vid, parent: vd.scp}
 	track := false
 	if sameValue && vd.uneval != emptyUneval {
 		ctx.mu.Lock()
 		track = !vd.uneval.isEmpty()
 		ctx.mu.Unlock()
 	}
-	child := vd.child(sch, v, loc, stack, unevalFrom(v, sch, track))
+	child := vd.child(sch, v, loc, scp, unevalFrom(v, sch, track))
 	child.handleMeta()
 	uneval, err := child.validate()
 	if err == nil && track {
