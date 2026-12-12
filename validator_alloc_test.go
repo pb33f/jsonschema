@@ -72,3 +72,23 @@ func regexpOf(t *testing.T, expr string) jsonschema.Regexp {
 	}
 	return re
 }
+
+// Increasing the number of siblings at a fixed depth must not allocate a
+// scope per item. Keep indices below 100 so strconv.Itoa uses static strings.
+func TestValidate_SiblingScopesAreReused(t *testing.T) {
+	sch := compileForTest(t, `{"type":"array","items":{"type":"array","items":{"type":"string"}}}`)
+	values := make([]any, 64)
+	for i := range values {
+		values[i] = []any{"a", "b"}
+	}
+	allocs := func(doc any) float64 {
+		return testing.AllocsPerRun(20, func() {
+			if err := sch.Validate(doc); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+	if one, many := allocs(values[:1]), allocs(values); many > one {
+		t.Fatalf("allocations grew with sibling count: one item %.0f, 64 items %.0f", one, many)
+	}
+}
