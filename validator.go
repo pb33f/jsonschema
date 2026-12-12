@@ -682,13 +682,14 @@ func (vd *validator) unevalValidate() {
 
 // validation helpers --
 
-func (vd *validator) child(sch *Schema, v any, vloc []string, stack scopeStack, callerNeeds bool) validator {
+// Keep unevalFrom at the call site so the compiler can inline child for each value.
+func (vd *validator) child(sch *Schema, v any, vloc []string, stack scopeStack, unevaluated *uneval) validator {
 	return validator{
 		v:            v,
 		vloc:         vloc,
 		sch:          sch,
 		stack:        stack,
-		uneval:       unevalFrom(v, sch, callerNeeds),
+		uneval:       unevaluated,
 		boolResult:   vd.boolResult,
 		regexpEngine: vd.regexpEngine,
 		meta:         vd.meta,
@@ -700,7 +701,7 @@ func (vd *validator) child(sch *Schema, v any, vloc []string, stack scopeStack, 
 
 func (vd *validator) validateSelf(sch *Schema, refKw string, boolResult bool) error {
 	stack := vd.stack.push(sch, refKw, vd.stack.current().vid)
-	subvd := vd.child(sch, vd.v, vd.vloc, stack, !vd.uneval.isEmpty())
+	subvd := vd.child(sch, vd.v, vd.vloc, stack, unevalFrom(vd.v, sch, !vd.uneval.isEmpty()))
 	subvd.boolResult = vd.boolResult || boolResult
 	subvd.handleMeta()
 	uneval, err := subvd.validate()
@@ -712,7 +713,7 @@ func (vd *validator) validateSelf(sch *Schema, refKw string, boolResult bool) er
 
 func (vd *validator) validateVal(sch *Schema, v any, vtok string) error {
 	stack := vd.stack.push(sch, "", vd.stack.current().vid+1)
-	subvd := vd.child(sch, v, append(vd.vloc, vtok), stack, false)
+	subvd := vd.child(sch, v, append(vd.vloc, vtok), stack, unevalFrom(v, sch, false))
 	subvd.handleMeta()
 	_, err := subvd.validate()
 	return err
@@ -905,16 +906,19 @@ func (s scopeStack) parent() scopeStack {
 
 func (s scopeStack) checkCycle() scopeStack {
 	sc := s.current()
-	for p := s.parent(); p.run != nil; p = p.parent() {
-		parent := p.current()
+	for {
+		s = s.parent()
+		if s.run == nil {
+			return s
+		}
+		parent := s.current()
 		if parent.vid != sc.vid {
-			break
+			return scopeStack{}
 		}
 		if parent.sch == sc.sch {
-			return p
+			return s
 		}
 	}
-	return scopeStack{}
 }
 
 func (s scopeStack) kwLoc() string {
