@@ -83,7 +83,7 @@ func (ctx *ValidatorContext) Validate(sch *Schema, v any, vpath []string) error 
 		track = !vd.uneval.isEmpty()
 		ctx.mu.Unlock()
 	}
-	child := vd.child(sch, v, loc, stack, track)
+	child := vd.child(sch, v, loc, stack, unevalFrom(v, sch, track))
 	child.handleMeta()
 	uneval, err := child.validate()
 	if err == nil && track {
