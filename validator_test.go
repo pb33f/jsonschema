@@ -180,6 +180,13 @@ func TestLargeNumberAlternatives(t *testing.T) {
 		{`{"not":{"prefixItems":[false,{"minimum":1}]}}`, []any{2, huge}, true},
 		{`{"not":{"contains":{"minimum":1},"unevaluatedItems":false}}`, []any{huge, 2}, false},
 		{`{"not":{"anyOf":[{"properties":{"a":{"minimum":1}}},true],"unevaluatedProperties":false}}`, map[string]any{"a": huge}, false},
+		{`{"not":{"contains":{"minimum":1},"unevaluatedItems":false}}`, []any{huge, 2, 0}, true},
+		{`{"not":{"anyOf":[{"properties":{"a":{"minimum":1}}},true],"unevaluatedProperties":false}}`, map[string]any{"a": huge, "b": 1}, true},
+		{`{"not":{"allOf":[{"contains":{"minimum":1}}],"unevaluatedItems":false}}`, []any{huge, 2}, false},
+		{`{"contains":{"minimum":1},"unevaluatedItems":true}`, []any{huge, 2}, true},
+		{`{"contains":{"minimum":1},"unevaluatedItems":{"type":"number"}}`, []any{huge, 2}, true},
+		{`{"anyOf":[{"properties":{"a":{"minimum":1}}},true],"unevaluatedProperties":true}`, map[string]any{"a": huge}, true},
+		{`{"anyOf":[{"properties":{"a":{"minimum":1}}},true],"unevaluatedProperties":{"type":"number"}}`, map[string]any{"a": huge, "b": 1}, true},
 		{`{"anyOf":[{"minimum":1},true]}`, huge, true},
 		{`{"anyOf":[true,{"minimum":1}]}`, huge, true},
 		{`{"not":{"anyOf":[{"minimum":1},false]}}`, huge, false},
@@ -237,6 +244,8 @@ func TestLargeNumberOutputLocations(t *testing.T) {
 	}{
 		{"content", `{"properties":{"x":{"contentMediaType":"application/json","contentSchema":{"minimum":1}}}}`,
 			string(huge), "/properties/x/contentSchema", ""},
+		{"chained ref", `{"properties":{"x":{"$ref":"#/$defs/m"}},"$defs":{"m":{"$ref":"#/$defs/n"},"n":{"minimum":1}}}`,
+			huge, "/properties/x/$ref/$ref", "https://example.com/schema.json#/$defs/n"},
 		{"ref", `{"properties":{"x":{"$ref":"#/$defs/n"}},"$defs":{"n":{"minimum":1}}}`,
 			huge, "/properties/x/$ref", "https://example.com/schema.json#/$defs/n"},
 	} {
@@ -255,5 +264,31 @@ func TestLargeNumberOutputLocations(t *testing.T) {
 				t.Fatalf("missing numeric cause: %+v", output)
 			}
 		})
+	}
+}
+
+func TestLargeNumberRecursiveReference(t *testing.T) {
+	schema := compileRegressionSchema(t, `{"items":{"$ref":"#"},"minimum":1}`)
+	const depth = 2400
+	var value any = json.Number("1e9999999")
+	for i := 0; i < depth; i++ {
+		value = []any{value}
+	}
+	var err *jsonschema.ValidationError
+	if !errors.As(schema.Validate(value), &err) || len(err.Causes) != 1 {
+		t.Fatal("expected a numeric error")
+	}
+	ref := err.Causes[0]
+	if _, ok := ref.ErrorKind.(*kind.Reference); !ok || len(ref.Causes) != 1 {
+		t.Fatal("expected one reference to the numeric constraint")
+	}
+	cause := ref.Causes[0]
+	if _, ok := cause.ErrorKind.(*kind.LargeNumber); !ok || len(cause.InstanceLocation) != depth {
+		t.Fatalf("got %T at depth %d", cause.ErrorKind, len(cause.InstanceLocation))
+	}
+	out := err.BasicOutput().Errors
+	if len(out) != 1 || out[0].KeywordLocation != "/items/$ref" ||
+		out[0].AbsoluteKeywordLocation != schema.Location || out[0].InstanceLocation != strings.Repeat("/0", depth) {
+		t.Fatal("missing recursive reference or numeric error location")
 	}
 }

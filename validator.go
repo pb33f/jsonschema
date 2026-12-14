@@ -461,6 +461,7 @@ func (vd *validator) arrValidate(arr []any) {
 		for i, item := range arr {
 			if err := vd.validateVal(s.Contains, item, strconv.Itoa(i)); err != nil {
 				if pending.record(err) {
+					vd.rememberUncertainToken(pending.err)
 					continue
 				}
 				if vd.stopOnLimit(err) {
@@ -487,7 +488,7 @@ func (vd *validator) arrValidate(arr []any) {
 			}
 			known, possible := len(matched), len(matched)+pending.count
 			canMatch := minimum <= maximum && known <= maximum && possible >= minimum
-			if canMatch && (known < minimum || possible > maximum || !vd.uneval.isEmpty()) {
+			if canMatch && (known < minimum || possible > maximum) {
 				vd.limit = pending.err
 				return
 			}
@@ -678,6 +679,7 @@ func (vd *validator) condValidate() {
 		for _, sch := range s.AnyOf {
 			if err := vd.validateSelf(sch, "", false); err != nil {
 				if pending.record(err) {
+					vd.rememberUncertainToken(pending.err)
 					continue
 				}
 				if vd.stopOnLimit(err) {
@@ -692,7 +694,7 @@ func (vd *validator) condValidate() {
 				}
 			}
 		}
-		if pending.err != nil && (!matched || !vd.uneval.isEmpty()) {
+		if pending.err != nil && !matched {
 			vd.limit = pending.err
 			return
 		}
@@ -761,6 +763,30 @@ func acceptsAll(s *Schema) bool {
 	return s == nil || (s.Bool != nil && *s.Bool)
 }
 
+// A successful alternative can settle validity without settling whether a
+// particular property or item was evaluated. Keep only the affected tokens.
+func (vd *validator) rememberUncertainToken(err *ValidationError) {
+	if vd.uneval.isEmpty() || len(err.InstanceLocation) <= vd.scp.depth {
+		return
+	}
+	vd.uneval.markUncertain(err.InstanceLocation[vd.scp.depth], err)
+}
+
+func (vd *validator) checkUnevaluated(sch *Schema, value any, token string) bool {
+	err := vd.validateVal(sch, value, token)
+	if err == nil {
+		return false
+	}
+	// If the fallback passes, its evaluation status cannot change the result.
+	// A failure on an uncertain token still depends on the comparison.
+	if pending := vd.uneval.uncertain[token]; pending != nil {
+		if _, depth := err.(*ValidationError).ErrorKind.(*kind.DepthLimit); !depth {
+			err = pending
+		}
+	}
+	return vd.addErr(err)
+}
+
 func (vd *validator) unevalValidate() {
 	s := vd.sch
 
@@ -768,7 +794,7 @@ func (vd *validator) unevalValidate() {
 	if obj, ok := vd.v.(map[string]any); ok && s.UnevaluatedProperties != nil {
 		for pname := range vd.uneval.props {
 			if pvalue, ok := obj[pname]; ok {
-				if vd.addErr(vd.validateVal(s.UnevaluatedProperties, pvalue, pname)) {
+				if vd.checkUnevaluated(s.UnevaluatedProperties, pvalue, pname) {
 					return
 				}
 			}
@@ -781,7 +807,7 @@ func (vd *validator) unevalValidate() {
 	// unevaluatedItems
 	if arr, ok := vd.v.([]any); ok && s.UnevaluatedItems != nil {
 		for i := range vd.uneval.items {
-			if vd.addErr(vd.validateVal(s.UnevaluatedItems, arr[i], strconv.Itoa(i))) {
+			if vd.checkUnevaluated(s.UnevaluatedItems, arr[i], strconv.Itoa(i)) {
 				return
 			}
 		}
@@ -854,6 +880,15 @@ func (vd *validator) validateRef(sch *Schema, kw string) error {
 		// Wrapping it at each recursive reference would copy every path prefix.
 		if _, depth := verr.ErrorKind.(*kind.DepthLimit); depth {
 			return verr
+		}
+		// Keep distinct reference locations for numeric errors, but avoid
+		// copying the path again when a recursive reference repeats.
+		if _, wrapped := verr.ErrorKind.(*kind.Reference); wrapped && verr.numericLimit() {
+			for cause := verr; len(cause.Causes) == 1; cause = cause.Causes[0] {
+				if ref, ok := cause.ErrorKind.(*kind.Reference); ok && cause.SchemaURL == vd.sch.Location && ref.Keyword == kw {
+					return verr
+				}
+			}
 		}
 		if vd.boolResult && !verr.numericLimit() {
 			return verr
@@ -1116,8 +1151,9 @@ func (sc *scope) kwLoc() string {
 // --
 
 type uneval struct {
-	props map[string]struct{}
-	items map[int]struct{}
+	props     map[string]struct{}
+	items     map[int]struct{}
+	uncertain map[string]*ValidationError
 }
 
 // emptyUneval is shared by every validator that tracks nothing. It is never written to.
@@ -1145,6 +1181,13 @@ func unevalFrom(v any, sch *Schema, callerNeeds bool) *uneval {
 	return emptyUneval
 }
 
+func (ue *uneval) markUncertain(token string, err *ValidationError) {
+	if ue.uncertain == nil {
+		ue.uncertain = make(map[string]*ValidationError)
+	}
+	ue.uncertain[token] = err
+}
+
 func (ue *uneval) merge(other *uneval) {
 	for k := range ue.props {
 		if _, ok := other.props[k]; !ok {
@@ -1154,6 +1197,11 @@ func (ue *uneval) merge(other *uneval) {
 	for i := range ue.items {
 		if _, ok := other.items[i]; !ok {
 			delete(ue.items, i)
+		}
+	}
+	if other.uncertain != nil && !ue.isEmpty() {
+		for token, err := range other.uncertain {
+			ue.markUncertain(token, err)
 		}
 	}
 }
