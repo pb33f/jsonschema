@@ -356,15 +356,29 @@ func equals(v1, v2 any) (bool, ErrorKind) {
 	}
 }
 
-func duplicates(arr []any) (int, int, ErrorKind) {
-	if len(arr) <= 20 {
-		for i, item := range arr {
-			// Hash containers and potentially unrepresentable numbers in full.
-			// A short-circuited comparison could miss a large exponent.
-			switch item.(type) {
-			case map[string]any, []any, json.Number, float32, float64:
-				return hashedDuplicates(arr)
+// A pairwise comparison may finish before reaching an unrepresentable
+// number in a nested value. Only those candidates need the full hash pass.
+func needsNumberCheck(v any) bool {
+	switch v := v.(type) {
+	case json.Number:
+		return strings.ContainsAny(string(v), "eE")
+	case float32, float64:
+		return typeOf(v) == invalidType
+	case []any:
+		return slices.ContainsFunc(v, needsNumberCheck)
+	case map[string]any:
+		for _, item := range v {
+			if needsNumberCheck(item) {
+				return true
 			}
+		}
+	}
+	return false
+}
+
+func duplicates(arr []any) (int, int, ErrorKind) {
+	if len(arr) <= 20 && !slices.ContainsFunc(arr, needsNumberCheck) {
+		for i := 1; i < len(arr); i++ {
 			for j := 0; j < i; j++ {
 				if ok, k := equals(arr[i], arr[j]); ok || k != nil {
 					return j, i, k
@@ -374,10 +388,6 @@ func duplicates(arr []any) (int, int, ErrorKind) {
 		return -1, -1, nil
 	}
 
-	return hashedDuplicates(arr)
-}
-
-func hashedDuplicates(arr []any) (int, int, ErrorKind) {
 	m := make(map[uint64][]int)
 	h := new(maphash.Hash)
 	for i, item := range arr {

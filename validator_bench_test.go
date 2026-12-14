@@ -108,3 +108,27 @@ func BenchmarkValidateNestedChildValue(b *testing.B) {
 		})
 	}
 }
+
+// BenchmarkValidateUniqueObjects covers the small pairwise check and the hash path.
+func BenchmarkValidateUniqueObjects(b *testing.B) {
+	sch := compileForTest(b, `{"uniqueItems":true}`)
+	for _, n := range []int{2, 4, 21} {
+		b.Run(fmt.Sprint(n), func(b *testing.B) {
+			items := make([]any, n)
+			for i := range items {
+				record := make(map[string]any, 10)
+				for j := 0; j < 10; j++ {
+					record[fmt.Sprintf("field%d", j)] = fmt.Sprintf("value%d-%d", i, j)
+				}
+				items[i] = record
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if err := sch.Validate(items); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}

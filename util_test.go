@@ -114,6 +114,21 @@ func TestEqualsLargeNumber(t *testing.T) {
 	}
 }
 
+func TestDuplicatesNumericRange(t *testing.T) {
+	for _, number := range []any{math.NaN(), math.Inf(-1), float32(math.Inf(1)), json.Number("1E9999999")} {
+		items := []any{[]any{"A", 1}, []any{"B", number}}
+		if _, _, err := duplicates(items); err == nil {
+			t.Errorf("expected an error for %v", number)
+		}
+	}
+	for _, number := range []any{float64(1), float32(1), json.Number("1"), json.Number("1e0")} {
+		items := []any{map[string]any{"n": 1}, map[string]any{"n": number}}
+		if i, j, err := duplicates(items); err != nil || i != 0 || j != 1 {
+			t.Errorf("missed equal numeric values 1 and %T(%v)", number, number)
+		}
+	}
+}
+
 func TestHashEquals(t *testing.T) {
 	tests := []struct {
 		v1, v2 any
