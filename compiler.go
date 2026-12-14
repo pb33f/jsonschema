@@ -48,10 +48,9 @@ func (c *Compiler) DefaultDraft(d *Draft) {
 
 // AssertFormat always enables format assertions.
 //
-// Default Behavior:
-// for draft-07: enabled.
-// for draft/2019-09: disabled unless metaschema says `format` vocabulary is required.
-// for draft/2020-12: disabled unless metaschema says `format-assertion` vocabulary is required.
+// Drafts 4 through 7 enable assertions by default. Later drafts enable them
+// when the metaschema declares the format vocabulary (2019-09) or the
+// format-assertion vocabulary (2020-12), even if the declaration is false.
 func (c *Compiler) AssertFormat() {
 	c.assertFormat = true
 }
@@ -72,8 +71,7 @@ func (c *Compiler) AssertContent() {
 //
 // NOTE:
 //   - "regex" format can not be overridden
-//   - format assertions are disabled for draft >= 2019-09
-//     see [Compiler.AssertFormat]
+//   - see [Compiler.AssertFormat] for when format assertions apply.
 func (c *Compiler) RegisterFormat(f *Format) {
 	if f.Name != "regex" {
 		c.formats[f.Name] = f

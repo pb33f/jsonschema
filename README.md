@@ -12,7 +12,7 @@ see [godoc](https://pkg.go.dev/github.com/pb33f/jsonschema/v6) for examples
 
 ## Library Features
 
-- [x] pass [JSON-Schema-Test-Suite](https://github.com/json-schema-org/JSON-Schema-Test-Suite) excluding optional(compare with other impls at [bowtie](https://bowtie-json-schema.github.io/bowtie/#))
+- [x] Run the [JSON Schema Test Suite](https://github.com/json-schema-org/JSON-Schema-Test-Suite) across five drafts. The [test runner](suite_test.go) excludes internationalized email and hostname formats, full A-label validation, and selected optional regex and floating-point tests.
   - [x] [![draft-04](https://img.shields.io/endpoint?url=https://bowtie.report/badges/go-jsonschema/compliance/draft4.json)](https://bowtie.report/#/dialects/draft4)
   - [x] [![draft-06](https://img.shields.io/endpoint?url=https://bowtie.report/badges/go-jsonschema/compliance/draft6.json)](https://bowtie.report/#/dialects/draft6)
   - [x] [![draft-07](https://img.shields.io/endpoint?url=https://bowtie.report/badges/go-jsonschema/compliance/draft7.json)](https://bowtie.report/#/dialects/draft7)
@@ -54,7 +54,7 @@ see [godoc](https://pkg.go.dev/github.com/pb33f/jsonschema/v6) for examples
     - [x] basic
     - [x] detailed
 - [x] custom vocabulary
-    - enable via `$vocabulary` for draft >=2019-19
+    - enable via `$vocabulary` for draft >= 2019-09
     - enable via flag for draft <= 7
 - [x] mixed dialect support
 
