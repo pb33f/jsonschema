@@ -292,3 +292,54 @@ func TestLargeNumberRecursiveReference(t *testing.T) {
 		t.Fatal("missing recursive reference or numeric error location")
 	}
 }
+
+func TestLargeNumberPossibleAnnotations(t *testing.T) {
+	for _, test := range []struct {
+		schema string
+		array  bool
+	}{
+		{`{"not":{"anyOf":[{"properties":{"a":{"minimum":1},"b":true}},true],"unevaluatedProperties":false}}`, false},
+		{`{"not":{"anyOf":[{"prefixItems":[{"minimum":1},true]},true],"unevaluatedItems":false}}`, true},
+		{`{"not":{"anyOf":[{"$ref":"#/$defs/check"},true],"unevaluatedProperties":false},"$defs":{"check":{"properties":{"a":{"minimum":1},"b":true}}}}`, false},
+	} {
+		schema := compileForTest(t, test.schema)
+		for _, n := range []json.Number{"1e9999999", "2", "0"} {
+			var value any = map[string]any{"a": n, "b": 1}
+			if test.array {
+				value = []any{n, 1}
+			}
+			err := schema.Validate(value)
+			if (err == nil) != (n == "0") {
+				t.Errorf("%s with %s returned %v", test.schema, n, err)
+			} else if n == "1e9999999" && !strings.Contains(err.Error(), "number too large") {
+				t.Errorf("missing numeric error: %v", err)
+			}
+		}
+	}
+}
+
+func TestLargeNumberMutualReferences(t *testing.T) {
+	root := compileRegressionSchema(t, `{
+		"$ref":"#/$defs/a",
+		"$defs":{
+			"a":{"items":{"$ref":"#/$defs/b"}},
+			"b":{"items":{"$ref":"#/$defs/a"},"minimum":1}
+		}
+	}`)
+	var value any = json.Number("1e9999999")
+	for i := 1; i <= 5; i++ {
+		value = []any{value}
+		if i%2 == 0 {
+			continue
+		}
+		var err *jsonschema.ValidationError
+		if !errors.As(root.Validate(value), &err) {
+			t.Fatal("expected numeric error")
+		}
+		out := err.BasicOutput().Errors
+		if len(out) != 1 || out[0].KeywordLocation != "/$ref/items/$ref" ||
+			out[0].AbsoluteKeywordLocation != root.Location+"/$defs/b" || out[0].InstanceLocation != strings.Repeat("/0", i) {
+			t.Fatalf("depth %d: invalid reference path %+v", i, out)
+		}
+	}
+}

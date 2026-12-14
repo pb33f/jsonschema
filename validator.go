@@ -461,7 +461,9 @@ func (vd *validator) arrValidate(arr []any) {
 		for i, item := range arr {
 			if err := vd.validateVal(s.Contains, item, strconv.Itoa(i)); err != nil {
 				if pending.record(err) {
-					vd.rememberUncertainToken(pending.err)
+					if _, tracked := vd.uneval.items[i]; tracked {
+						vd.uneval.markUncertain(strconv.Itoa(i), pending.err)
+					}
 					continue
 				}
 				if vd.stopOnLimit(err) {
@@ -679,7 +681,6 @@ func (vd *validator) condValidate() {
 		for _, sch := range s.AnyOf {
 			if err := vd.validateSelf(sch, "", false); err != nil {
 				if pending.record(err) {
-					vd.rememberUncertainToken(pending.err)
 					continue
 				}
 				if vd.stopOnLimit(err) {
@@ -763,15 +764,6 @@ func acceptsAll(s *Schema) bool {
 	return s == nil || (s.Bool != nil && *s.Bool)
 }
 
-// A successful alternative can settle validity without settling whether a
-// particular property or item was evaluated. Keep only the affected tokens.
-func (vd *validator) rememberUncertainToken(err *ValidationError) {
-	if vd.uneval.isEmpty() || len(err.InstanceLocation) <= vd.scp.depth {
-		return
-	}
-	vd.uneval.markUncertain(err.InstanceLocation[vd.scp.depth], err)
-}
-
 func (vd *validator) checkUnevaluated(sch *Schema, value any, token string) bool {
 	err := vd.validateVal(sch, value, token)
 	if err == nil {
@@ -841,7 +833,10 @@ func (vd *validator) validateSelf(sch *Schema, refKw string, boolResult bool) er
 	subvd.handleMeta()
 	uneval, err := subvd.validate()
 	if err == nil {
-		vd.uneval.merge(uneval)
+		vd.uneval.merge(uneval, nil)
+	} else if !vd.uneval.isEmpty() && err.(*ValidationError).numericLimit() {
+		// The entire branch may contribute annotations, even through a reference.
+		vd.uneval.merge(subvd.uneval, err.(*ValidationError))
 	}
 	return err
 }
@@ -885,8 +880,8 @@ func (vd *validator) validateRef(sch *Schema, kw string) error {
 		// copying the path again when a recursive reference repeats.
 		if _, wrapped := verr.ErrorKind.(*kind.Reference); wrapped && verr.numericLimit() {
 			for cause := verr; len(cause.Causes) == 1; cause = cause.Causes[0] {
-				if ref, ok := cause.ErrorKind.(*kind.Reference); ok && cause.SchemaURL == vd.sch.Location && ref.Keyword == kw {
-					return verr
+				if ref, ok := cause.ErrorKind.(*kind.Reference); ok && cause.SchemaURL == vd.sch.Location && ref.Keyword == kw && ref.URL == sch.Location {
+					return cause
 				}
 			}
 		}
@@ -1188,19 +1183,32 @@ func (ue *uneval) markUncertain(token string, err *ValidationError) {
 	ue.uncertain[token] = err
 }
 
-func (ue *uneval) merge(other *uneval) {
+// A successful branch settles its evaluated tokens. When a numeric limit
+// prevents a decision, keep those tokens for the unevaluated keywords.
+func (ue *uneval) merge(other *uneval, pending *ValidationError) {
 	for k := range ue.props {
 		if _, ok := other.props[k]; !ok {
-			delete(ue.props, k)
+			if pending == nil {
+				delete(ue.props, k)
+			} else {
+				ue.markUncertain(k, pending)
+			}
 		}
 	}
 	for i := range ue.items {
 		if _, ok := other.items[i]; !ok {
-			delete(ue.items, i)
+			if pending == nil {
+				delete(ue.items, i)
+			} else {
+				ue.markUncertain(strconv.Itoa(i), pending)
+			}
 		}
 	}
 	if other.uncertain != nil && !ue.isEmpty() {
 		for token, err := range other.uncertain {
+			if pending != nil {
+				err = pending
+			}
 			ue.markUncertain(token, err)
 		}
 	}

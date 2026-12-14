@@ -95,7 +95,7 @@ func (ctx *ValidatorContext) Validate(sch *Schema, v any, vpath []string) error 
 	uneval, err := child.validate()
 	if err == nil && track {
 		ctx.mu.Lock()
-		vd.uneval.merge(uneval)
+		vd.uneval.merge(uneval, nil)
 		ctx.mu.Unlock()
 	}
 	return err
