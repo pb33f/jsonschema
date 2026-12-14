@@ -754,8 +754,13 @@ func (vd *validator) handleMeta() {
 func (vd *validator) validateRef(sch *Schema, kw string) error {
 	err := vd.validateSelf(sch, kw, false)
 	if err != nil {
-		refErr := vd.error(&kind.Reference{Keyword: kw, URL: sch.Location})
 		verr := err.(*ValidationError)
+		// The limit already identifies the failing schema and full instance path.
+		// Wrapping it at each recursive reference would copy every path prefix.
+		if _, limit := verr.ErrorKind.(*kind.DepthLimit); limit {
+			return verr
+		}
+		refErr := vd.error(&kind.Reference{Keyword: kw, URL: sch.Location})
 		if _, ok := verr.ErrorKind.(*kind.Group); ok {
 			refErr.Causes = verr.Causes
 		} else {
