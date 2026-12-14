@@ -66,7 +66,7 @@ type validator struct {
 	scp        *scope
 	uneval     *uneval
 	errors     []*ValidationError
-	limit      *ValidationError // a depth or numeric limit ends this branch
+	limit      *ValidationError // depth stops traversal, numeric comparisons can remain undecided
 	boolResult bool             // only validity is needed
 	meta       *Schema          // active metaschema, which can change across resources
 	opts       *metaOptions
@@ -180,13 +180,13 @@ func (vd *validator) validate() (*uneval, error) {
 	}
 
 	if len(vd.errors) == 0 || !vd.boolResult {
-		if s.DraftVersion >= 2019 && vd.limit == nil {
+		if s.DraftVersion >= 2019 && !vd.depthExceeded() {
 			vd.validateRefs()
 		}
-		if vd.limit == nil {
+		if !vd.depthExceeded() {
 			vd.condValidate()
 		}
-		if len(s.Extensions) > 0 && vd.limit == nil {
+		if len(s.Extensions) > 0 && !vd.depthExceeded() {
 			vd.extValidate(v)
 		}
 		if s.DraftVersion >= 2019 && vd.limit == nil {
@@ -194,7 +194,9 @@ func (vd *validator) validate() (*uneval, error) {
 		}
 	}
 
-	if vd.limit != nil {
+	// Sibling keywords form a conjunction. A definite mismatch decides it
+	// even when another comparison could not represent its number.
+	if vd.limit != nil && (len(vd.errors) == 0 || vd.depthExceeded()) {
 		return nil, vd.limit
 	}
 	switch len(vd.errors) {
@@ -221,11 +223,11 @@ func (vd *validator) extValidate(v any) {
 	extCtx.ctx.extensionState = &extCtx.state
 	for _, ext := range vd.sch.Extensions {
 		ext.Validate(&extCtx.ctx, v)
-		if extCtx.state.vd.limit != nil {
-			vd.limit = extCtx.state.vd.limit
-			return
+		if extCtx.state.vd.depthExceeded() {
+			break
 		}
 	}
+	vd.limit = extCtx.state.vd.limit
 	vd.errors = extCtx.state.vd.errors
 }
 
@@ -479,9 +481,13 @@ func (vd *validator) arrValidate(arr []any) {
 			if s.MinContains != nil {
 				minimum = *s.MinContains
 			}
+			maximum := len(arr)
+			if s.MaxContains != nil {
+				maximum = *s.MaxContains
+			}
 			known, possible := len(matched), len(matched)+pending.count
-			if (known < minimum && possible >= minimum) ||
-				(s.MaxContains != nil && known <= *s.MaxContains && possible > *s.MaxContains) {
+			canMatch := minimum <= maximum && known <= maximum && possible >= minimum
+			if canMatch && (known < minimum || possible > maximum || !vd.uneval.isEmpty()) {
 				vd.limit = pending.err
 				return
 			}
@@ -686,11 +692,11 @@ func (vd *validator) condValidate() {
 				}
 			}
 		}
+		if pending.err != nil && (!matched || !vd.uneval.isEmpty()) {
+			vd.limit = pending.err
+			return
+		}
 		if !matched {
-			if pending.err != nil {
-				vd.limit = pending.err
-				return
-			}
 			vd.addErrors(errors, &kind.AnyOf{})
 		}
 	}
@@ -733,6 +739,10 @@ func (vd *validator) condValidate() {
 
 	// if, then, else --
 	if s.If != nil {
+		// A conditional with no constraints can only contribute annotations.
+		if vd.uneval.isEmpty() && acceptsAll(s.Then) && acceptsAll(s.Else) {
+			return
+		}
 		err := vd.validateSelf(s.If, "", true)
 		if vd.stopOnLimit(err) {
 			return
@@ -745,6 +755,10 @@ func (vd *validator) condValidate() {
 			vd.addErr(vd.validateSelf(s.Else, "", false))
 		}
 	}
+}
+
+func acceptsAll(s *Schema) bool {
+	return s == nil || (s.Bool != nil && *s.Bool)
 }
 
 func (vd *validator) unevalValidate() {
@@ -838,10 +852,13 @@ func (vd *validator) validateRef(sch *Schema, kw string) error {
 		verr := err.(*ValidationError)
 		// The limit already identifies the failing schema and full instance path.
 		// Wrapping it at each recursive reference would copy every path prefix.
-		if isValidationLimit(verr.ErrorKind) {
+		if _, depth := verr.ErrorKind.(*kind.DepthLimit); depth {
 			return verr
 		}
-		refErr := vd.error(&kind.Reference{Keyword: kw, URL: sch.Location})
+		if vd.boolResult && !verr.numericLimit() {
+			return verr
+		}
+		refErr := vd.detailedError(&kind.Reference{Keyword: kw, URL: sch.Location})
 		if _, ok := verr.ErrorKind.(*kind.Group); ok {
 			refErr.Causes = verr.Causes
 		} else {
@@ -921,12 +938,37 @@ type pendingNumbers struct {
 
 func (p *pendingNumbers) record(err error) bool {
 	verr := err.(*ValidationError)
-	if _, ok := verr.ErrorKind.(*kind.LargeNumber); !ok {
+	if !verr.numericLimit() {
 		return false
 	}
 	p.err = verr
 	p.count++
 	return true
+}
+
+// References and decoded content keep their diagnostic locations while
+// forwarding an unresolved comparison to the enclosing applicator.
+func (e *ValidationError) numericLimit() bool {
+	for {
+		switch e.ErrorKind.(type) {
+		case *kind.LargeNumber:
+			return true
+		case *kind.Reference, *kind.ContentSchema, *kind.PropertyNames:
+			if len(e.Causes) == 1 {
+				e = e.Causes[0]
+				continue
+			}
+		}
+		return false
+	}
+}
+
+func (vd *validator) depthExceeded() bool {
+	if vd.limit == nil {
+		return false
+	}
+	_, depth := vd.limit.ErrorKind.(*kind.DepthLimit)
+	return depth
 }
 
 func isValidationLimit(k ErrorKind) bool {
@@ -941,6 +983,10 @@ func (vd *validator) error(kind ErrorKind) *ValidationError {
 	if vd.boolResult && !isValidationLimit(kind) {
 		return &ValidationError{}
 	}
+	return vd.detailedError(kind)
+}
+
+func (vd *validator) detailedError(kind ErrorKind) *ValidationError {
 	return &ValidationError{
 		SchemaURL:        vd.sch.Location,
 		InstanceLocation: vd.instanceLocation(),
@@ -953,7 +999,10 @@ func (vd *validator) error(kind ErrorKind) *ValidationError {
 // or copy the path into a wrapper at every level.
 func (vd *validator) stopOnLimit(err error) bool {
 	verr, _ := err.(*ValidationError)
-	if verr == nil || !isValidationLimit(verr.ErrorKind) {
+	if verr == nil {
+		return false
+	}
+	if _, depth := verr.ErrorKind.(*kind.DepthLimit); !depth && !verr.numericLimit() {
 		return false
 	}
 	vd.limit = verr
@@ -966,7 +1015,7 @@ func (vd *validator) addErr(err error) bool {
 		return false
 	}
 	if vd.stopOnLimit(err) {
-		return true
+		return vd.depthExceeded()
 	}
 	vd.errors = append(vd.errors, err.(*ValidationError))
 	return false
@@ -976,8 +1025,11 @@ func (vd *validator) addErr(err error) bool {
 // cause before replacing their top-level schema wrapper with the keyword.
 func (vd *validator) addNestedError(err error, location string, k ErrorKind) bool {
 	verr := err.(*ValidationError)
-	if len(verr.Causes) == 1 && vd.stopOnLimit(verr.Causes[0]) {
-		return true
+	if len(verr.Causes) == 1 {
+		if _, depth := verr.Causes[0].ErrorKind.(*kind.DepthLimit); depth {
+			vd.limit = verr.Causes[0]
+			return true
+		}
 	}
 	verr.InstanceLocation = vd.instanceLocation()
 	verr.SchemaURL = location

@@ -174,6 +174,12 @@ func TestLargeNumberAlternatives(t *testing.T) {
 		value  any
 		valid  bool
 	}{
+		{`{"if":{"minimum":1}}`, huge, true},
+		{`{"if":{"minimum":1},"then":true,"else":true}`, huge, true},
+		{`{"not":{"prefixItems":[{"minimum":1},false]}}`, []any{huge, 2}, true},
+		{`{"not":{"prefixItems":[false,{"minimum":1}]}}`, []any{2, huge}, true},
+		{`{"not":{"contains":{"minimum":1},"unevaluatedItems":false}}`, []any{huge, 2}, false},
+		{`{"not":{"anyOf":[{"properties":{"a":{"minimum":1}}},true],"unevaluatedProperties":false}}`, map[string]any{"a": huge}, false},
 		{`{"anyOf":[{"minimum":1},true]}`, huge, true},
 		{`{"anyOf":[true,{"minimum":1}]}`, huge, true},
 		{`{"not":{"anyOf":[{"minimum":1},false]}}`, huge, false},
@@ -185,6 +191,7 @@ func TestLargeNumberAlternatives(t *testing.T) {
 		{`{"not":{"contains":{"minimum":1}}}`, []any{huge, 0}, false},
 		{`{"contains":{"minimum":1},"maxContains":1}`, []any{huge, 2}, false},
 		{`{"not":{"contains":{"minimum":1},"minContains":3}}`, []any{huge, 2}, true},
+		{`{"not":{"contains":{"minimum":1},"maxContains":0}}`, []any{huge}, true},
 	} {
 		err := compileForTest(t, test.schema).Validate(test.value)
 		if test.valid {
@@ -199,5 +206,54 @@ func TestLargeNumberAlternatives(t *testing.T) {
 		} else if _, ok := verr.Causes[0].ErrorKind.(*kind.LargeNumber); !ok {
 			t.Errorf("%s: got %T, want LargeNumber", test.schema, verr.Causes[0].ErrorKind)
 		}
+	}
+}
+
+func TestLargeNumberSiblingMismatch(t *testing.T) {
+	huge := json.Number("1e9999999")
+	obj := map[string]any{"a": huge, "b": 2}
+	root := compileForTest(t, `{"not":{"properties":{"a":{"minimum":1},"b":false}}}`)
+	for i := 0; i < 200; i++ {
+		if err := root.Validate(obj); err != nil {
+			t.Fatalf("b always fails, regardless of which property is checked first: %v", err)
+		}
+	}
+	delete(obj, "b")
+	var err *jsonschema.ValidationError
+	if !errors.As(root.Validate(obj), &err) || len(err.Causes) != 1 {
+		t.Fatal("expected the unresolved comparison when there is no other mismatch")
+	}
+	if _, ok := err.Causes[0].ErrorKind.(*kind.LargeNumber); !ok {
+		t.Fatalf("got %T, want LargeNumber", err.Causes[0].ErrorKind)
+	}
+}
+
+func TestLargeNumberOutputLocations(t *testing.T) {
+	huge := json.Number("1e9999999")
+	for _, test := range []struct {
+		name, schema      string
+		value             any
+		keyword, absolute string
+	}{
+		{"content", `{"properties":{"x":{"contentMediaType":"application/json","contentSchema":{"minimum":1}}}}`,
+			string(huge), "/properties/x/contentSchema", ""},
+		{"ref", `{"properties":{"x":{"$ref":"#/$defs/n"}},"$defs":{"n":{"minimum":1}}}`,
+			huge, "/properties/x/$ref", "https://example.com/schema.json#/$defs/n"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			root := compileRegressionSchema(t, test.schema)
+			var err *jsonschema.ValidationError
+			if !errors.As(root.Validate(map[string]any{"x": test.value}), &err) {
+				t.Fatal("expected validation error")
+			}
+			output := err.BasicOutput().Errors
+			if len(output) == 0 || output[0].InstanceLocation != "/x" ||
+				output[0].KeywordLocation != test.keyword || output[0].AbsoluteKeywordLocation != test.absolute {
+				t.Fatalf("wrong location: %+v", output)
+			}
+			if _, ok := output[len(output)-1].Error.Kind.(*kind.LargeNumber); !ok {
+				t.Fatalf("missing numeric cause: %+v", output)
+			}
+		})
 	}
 }
