@@ -343,3 +343,20 @@ func TestLargeNumberMutualReferences(t *testing.T) {
 		}
 	}
 }
+
+func TestNotDoesNotContributeAnnotations(t *testing.T) {
+	schema := compileForTest(t, `{"not":{
+		"anyOf":[
+			{"not":{"properties":{"a":{"minimum":1},"b":true}}},
+			{"properties":{"a":true}}
+		],
+		"unevaluatedProperties":false
+	}}`)
+	// Only the second arm can mark properties. It never evaluates b, so the
+	// inner schema fails regardless of the numeric comparison.
+	for _, n := range []json.Number{"1e9999999", "2", "0"} {
+		if err := schema.Validate(map[string]any{"a": n, "b": 1}); err != nil {
+			t.Errorf("a=%s: %v", n, err)
+		}
+	}
+}

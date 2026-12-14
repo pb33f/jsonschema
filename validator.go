@@ -638,7 +638,10 @@ func (vd *validator) condValidate() {
 
 	// not --
 	if s.Not != nil {
-		err := vd.validateSelf(s.Not, "", true)
+		// A negated schema never contributes evaluation annotations.
+		negated := *vd
+		negated.uneval = emptyUneval
+		err := negated.validateSelf(s.Not, "", true)
 		if vd.stopOnLimit(err) {
 			return
 		}
