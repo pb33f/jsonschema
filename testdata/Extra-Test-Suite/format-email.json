@@ -21,6 +21,26 @@
 					"description": "leading plus sign in IPv4 address literal",
 					"data": "a@[1.2.3.+4]",
 					"valid": false
+				},
+				{
+					"description": "quoted backslash followed by a letter",
+					"data": "\"a\\b\"@example.org",
+					"valid": true
+				},
+				{
+					"description": "backslash escapes the closing quote",
+					"data": "\"a\\\"@example.org",
+					"valid": false
+				},
+				{
+					"description": "unclosed quoted local part",
+					"data": "\"unclosed@example.org",
+					"valid": false
+				},
+				{
+					"description": "unquoted tab",
+					"data": "a\tb@example.org",
+					"valid": false
 				}
 			]
 		}

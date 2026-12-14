@@ -354,6 +354,9 @@ func validateEmail(v any) error {
 				return LocalizableError("unescaped double quote in local part")
 			}
 		}
+		if backslash {
+			return LocalizableError("escaped closing quote in local part")
+		}
 	} else {
 		// unquoted
 		if strings.HasPrefix(local, ".") {
@@ -545,10 +548,8 @@ func validateDateTime(v any) error {
 }
 
 func parseURL(s string) (*gourl.URL, error) {
-	for _, ch := range "\\" {
-		if strings.ContainsRune(s, ch) {
-			return nil, LocalizableError("contains %q", ch)
-		}
+	if strings.ContainsRune(s, '\\') {
+		return nil, LocalizableError("contains a backslash")
 	}
 
 	u, err := gourl.Parse(s)
@@ -570,8 +571,15 @@ func parseURL(s string) (*gourl.URL, error) {
 	if strings.ContainsAny(u.RawPath, "[]") {
 		return nil, LocalizableError("square brackets are not allowed in a path segment")
 	}
-	if strings.Count(u.User.Username(), "@") > 0 {
-		return nil, LocalizableError("more than one at-sign in the authority")
+	if u.User != nil {
+		// Count delimiters before net/url decodes %40 in the userinfo.
+		_, authority, _ := strings.Cut(s, "//")
+		if end := strings.IndexAny(authority, "/?#"); end >= 0 {
+			authority = authority[:end]
+		}
+		if strings.Count(authority, "@") > 1 {
+			return nil, LocalizableError("more than one at-sign in the authority")
+		}
 	}
 
 	return u, nil
@@ -645,44 +653,32 @@ func validateURITemplate(v any) error {
 		return nil
 	}
 
-	// varname       = varchar *( ["."] varchar )
-	// varchar       = ALPHA / DIGIT / "_" / pct-encoded
-	// pct-encoded   = "%" HEXDIG HEXDIG
+	// RFC 6570 section 2.3 permits a single dot between variable name characters.
 	validVar := func(v string) bool {
-		i := 0
-		for {
-			if i == len(v) {
-				return i > 0
-			}
-
+		if v == "" || v[0] == '.' {
+			return false
+		}
+		for i := 0; i < len(v); i++ {
 			ch := v[i]
-			if ch == '.' {
-				i++
-				if i == len(v) {
+			switch {
+			case ch >= 'a' && ch <= 'z', ch >= 'A' && ch <= 'Z', ch >= '0' && ch <= '9', ch == '_':
+			case ch == '.':
+				if i+1 == len(v) || v[i+1] == '.' {
 					return false
 				}
-				ch = v[i]
-			}
-			switch {
-			case (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9'):
-				i++
 			case ch == '%':
-				i++
-				for j := 1; j <= 2; j++ {
-					if i == len(v) {
-						return false
-					}
-					ch = v[i]
-					if (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F') {
-						i++
-					} else {
-						return false
-					}
+				if i+2 >= len(v) {
+					return false
 				}
+				if _, err := strconv.ParseUint(v[i+1:i+3], 16, 8); err != nil {
+					return false
+				}
+				i += 2
 			default:
 				return false
 			}
 		}
+		return true
 	}
 
 	validateExpr := func(s string) error {
@@ -698,7 +694,7 @@ func validateURITemplate(v any) error {
 				if len(after) > 0 && after[0] == '0' {
 					return LocalizableError("leading zero in prefix length %q", after)
 				}
-				n, err := strconv.Atoi(after)
+				n, err := atoi(after)
 				if err != nil {
 					return LocalizableError("invalid prefix length %q", after)
 				}
@@ -706,8 +702,9 @@ func validateURITemplate(v any) error {
 					return LocalizableError("invalid prefix length %q", after)
 				}
 				v = before
+			} else {
+				v = strings.TrimSuffix(v, "*")
 			}
-			v = strings.TrimSuffix(v, "*")
 			if !validVar(v) {
 				return LocalizableError("invalid varspec %q", v)
 			}
@@ -716,12 +713,11 @@ func validateURITemplate(v any) error {
 	}
 
 	var url strings.Builder
-	var expr strings.Builder
 	open := -1
 	for i, ch := range s {
 		switch ch {
 		case '{':
-			if open > 0 {
+			if open >= 0 {
 				return LocalizableError("nested curly braces")
 			}
 			open = i
@@ -729,11 +725,10 @@ func validateURITemplate(v any) error {
 			if open < 0 {
 				return LocalizableError("no matching open brace")
 			}
-			open = -1
-			if err := validateExpr(expr.String()); err != nil {
+			if err := validateExpr(s[open+1 : i]); err != nil {
 				return err
 			}
-			expr.Reset()
+			open = -1
 			url.WriteString("EXPR")
 		default:
 			if open == -1 {
@@ -741,13 +736,10 @@ func validateURITemplate(v any) error {
 					return LocalizableError("invalid char %q in a literal", ch)
 				}
 				url.WriteRune(ch)
-			} else {
-				expr.WriteRune(ch)
 			}
-			continue
 		}
 	}
-	if open > 0 {
+	if open >= 0 {
 		return LocalizableError("no matching closing brace")
 	}
 	_, err := parseURL(url.String())
