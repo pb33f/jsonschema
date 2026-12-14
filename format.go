@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 )
 
 // Format defined specific format.
@@ -25,15 +26,15 @@ var formats = map[string]*Format{
 	"period":                {"period", validatePeriod},
 	"ipv4":                  {"ipv4", validateIPV4},
 	"ipv6":                  {"ipv6", validateIPV6},
-	"hostname":              {"hostname", validateHostname},
+	"hostname":              {"hostname", func(v any) error { return validateHostname(v, true) }},
 	"email":                 {"email", validateEmail},
 	"date":                  {"date", validateDate},
 	"time":                  {"time", validateTime},
 	"date-time":             {"date-time", validateDateTime},
 	"uri":                   {"uri", validateURI},
-	"iri":                   {"iri", validateURI},
+	"iri":                   {"iri", validateIRI},
 	"uri-reference":         {"uri-reference", validateURIReference},
-	"iri-reference":         {"iri-reference", validateURIReference},
+	"iri-reference":         {"iri-reference", validateIRIReference},
 	"uri-template":          {"uri-template", validateURITemplate},
 	"semver":                {"semver", validateSemver},
 }
@@ -201,12 +202,23 @@ func validateDuration(v any) error {
 				}
 				return LocalizableError("invalid unit %q", unit)
 			}
+			if j != 0 && len(units) < len(allUnits[i]) {
+				return LocalizableError("missing unit %q", units[0])
+			}
 			units = units[j+1:]
 			s = s[1:]
 		}
 	}
 
 	return nil
+}
+
+// atoi is like strconv.Atoi, but ensures no leading '+' or '-' sign.
+func atoi(s string) (int, error) {
+	if s != "" && (s[0] == '+' || s[0] == '-') {
+		return 0, &strconv.NumError{Func: "Atoi", Num: s, Err: strconv.ErrSyntax}
+	}
+	return strconv.Atoi(s)
 }
 
 func validateIPV4(v any) error {
@@ -222,7 +234,7 @@ func validateIPV4(v any) error {
 		if len(group) > 1 && group[0] == '0' {
 			return LocalizableError("leading zeros")
 		}
-		n, err := strconv.Atoi(group)
+		n, err := atoi(group)
 		if err != nil {
 			return err
 		}
@@ -251,15 +263,16 @@ func validateIPV6(v any) error {
 	return nil
 }
 
-// see https://en.wikipedia.org/wiki/Hostname#Restrictions_on_valid_host_names
-func validateHostname(v any) error {
+// Drafts 4 and 6 allow double hyphens in any interior position.
+var legacyHostname = &Format{"hostname", func(v any) error { return validateHostname(v, false) }}
+
+func validateHostname(v any, checkReserved bool) error {
 	s, ok := v.(string)
 	if !ok {
 		return nil
 	}
 
-	// entire hostname (including the delimiting dots but not a trailing dot) has a maximum of 253 ASCII characters
-	s = strings.TrimSuffix(s, ".")
+	// entire hostname including the delimiting dots has a maximum of 253 ASCII characters
 	if len(s) > 253 {
 		return LocalizableError("more than 253 characters long")
 	}
@@ -291,6 +304,10 @@ func validateHostname(v any) error {
 				return LocalizableError("invalid character %q", ch)
 			}
 		}
+
+		if checkReserved && len(label) >= 4 && label[2:4] == "--" && !strings.EqualFold(label[:2], "xn") {
+			return LocalizableError("two hyphens in 3rd and 4th positions")
+		}
 	}
 	return nil
 }
@@ -313,6 +330,10 @@ func validateEmail(v any) error {
 	}
 	local, domain := s[:at], s[at+1:]
 
+	if local == "" {
+		return LocalizableError("empty local part")
+	}
+
 	// local part may be up to 64 characters long
 	if len(local) > 64 {
 		return LocalizableError("local part more than 64 characters long")
@@ -321,8 +342,22 @@ func validateEmail(v any) error {
 	if len(local) > 1 && strings.HasPrefix(local, `"`) && strings.HasSuffix(local, `"`) {
 		// quoted
 		local := local[1 : len(local)-1]
-		if strings.IndexByte(local, '\\') != -1 || strings.IndexByte(local, '"') != -1 {
-			return LocalizableError("backslash and quote are not allowed within quoted local part")
+
+		backslash := false
+		for _, ch := range local {
+			if (ch < ' ' && ch != '\t') || ch >= unicode.MaxASCII {
+				return LocalizableError("invalid character %q in quoted local part", ch)
+			}
+			if backslash {
+				backslash = false
+			} else if ch == '\\' {
+				backslash = true
+			} else if ch == '"' {
+				return LocalizableError("unescaped double quote in local part")
+			}
+		}
+		if backslash {
+			return LocalizableError("escaped closing quote in local part")
 		}
 	} else {
 		// unquoted
@@ -354,11 +389,13 @@ func validateEmail(v any) error {
 	// domain if enclosed in brackets, must match an IP address
 	if strings.HasPrefix(domain, "[") && strings.HasSuffix(domain, "]") {
 		domain = domain[1 : len(domain)-1]
-		if rem, ok := strings.CutPrefix(domain, "IPv6:"); ok {
-			if err := validateIPV6(rem); err != nil {
-				return LocalizableError("invalid ipv6 address: %v", err)
+		if tlen := len("IPV6:"); len(domain) >= tlen {
+			if strings.EqualFold(domain[0:tlen], "IPV6:") {
+				if err := validateIPV6(domain[tlen:]); err != nil {
+					return LocalizableError("invalid ipv6 address: %v", err)
+				}
+				return nil
 			}
-			return nil
 		}
 		if err := validateIPV4(domain); err != nil {
 			return LocalizableError("invalid ipv4 address: %v", err)
@@ -367,7 +404,7 @@ func validateEmail(v any) error {
 	}
 
 	// domain must match the requirements for a hostname
-	if err := validateHostname(domain); err != nil {
+	if err := validateHostname(domain, false); err != nil {
 		return LocalizableError("invalid domain: %v", err)
 	}
 
@@ -403,7 +440,7 @@ func validateTime(v any) error {
 	// parse hh:mm:ss
 	var hms []int
 	for _, tok := range strings.SplitN(str[:8], ":", 3) {
-		i, err := strconv.Atoi(tok)
+		i, err := atoi(tok)
 		if err != nil {
 			return LocalizableError("invalid hour/min/sec")
 		}
@@ -458,7 +495,7 @@ func validateTime(v any) error {
 
 		var zhm []int
 		for _, tok := range strings.SplitN(str, ":", 2) {
-			i, err := strconv.Atoi(tok)
+			i, err := atoi(tok)
 			if err != nil {
 				return LocalizableError("invalid hour/min in offset")
 			}
@@ -513,6 +550,10 @@ func validateDateTime(v any) error {
 }
 
 func parseURL(s string) (*gourl.URL, error) {
+	if strings.ContainsRune(s, '\\') {
+		return nil, LocalizableError("contains a backslash")
+	}
+
 	u, err := gourl.Parse(s)
 	if err != nil {
 		return nil, err
@@ -529,7 +570,35 @@ func parseURL(s string) (*gourl.URL, error) {
 		}
 	}
 
+	if strings.ContainsAny(u.RawPath, "[]") {
+		return nil, LocalizableError("square brackets are not allowed in a path segment")
+	}
+	if u.User != nil {
+		// Count delimiters before net/url decodes %40 in the userinfo.
+		_, authority, _ := strings.Cut(s, "//")
+		if end := strings.IndexAny(authority, "/?#"); end >= 0 {
+			authority = authority[:end]
+		}
+		if strings.Count(authority, "@") > 1 {
+			return nil, LocalizableError("more than one at-sign in the authority")
+		}
+	}
+
 	return u, nil
+}
+
+func parseURI(s string) (*gourl.URL, error) {
+	for _, ch := range s {
+		if ch > unicode.MaxASCII {
+			return nil, LocalizableError("contains non-ASCII character")
+		}
+	}
+	for _, ch := range "\\\"<>{}^`| " {
+		if strings.ContainsRune(s, ch) {
+			return nil, LocalizableError("contains %q", ch)
+		}
+	}
+	return parseURL(s)
 }
 
 func validateURI(v any) error {
@@ -537,7 +606,7 @@ func validateURI(v any) error {
 	if !ok {
 		return nil
 	}
-	u, err := parseURL(s)
+	u, err := parseURI(s)
 	if err != nil {
 		return err
 	}
@@ -552,8 +621,29 @@ func validateURIReference(v any) error {
 	if !ok {
 		return nil
 	}
-	if strings.Contains(s, `\`) {
-		return LocalizableError(`contains \`)
+	_, err := parseURI(s)
+	return err
+}
+
+func validateIRI(v any) error {
+	s, ok := v.(string)
+	if !ok {
+		return nil
+	}
+	u, err := parseURL(s)
+	if err != nil {
+		return err
+	}
+	if !u.IsAbs() {
+		return LocalizableError("relative url")
+	}
+	return nil
+}
+
+func validateIRIReference(v any) error {
+	s, ok := v.(string)
+	if !ok {
+		return nil
 	}
 	_, err := parseURL(s)
 	return err
@@ -564,50 +654,118 @@ func validateURITemplate(v any) error {
 	if !ok {
 		return nil
 	}
-	u, err := parseURL(s)
-	if err != nil {
-		return err
-	}
-	for _, tok := range strings.Split(u.RawPath, "/") {
-		tok, err = decode(tok)
-		if err != nil {
-			return LocalizableError("percent decode failed: %v", err)
+
+	// Percent escapes must be complete within a literal or variable name.
+	validEscape := func(s string) bool {
+		if len(s) < 3 {
+			return false
 		}
-		want := true
-		for _, ch := range tok {
-			var got bool
-			switch ch {
-			case '{':
-				got = true
-			case '}':
-				got = false
+		_, err := strconv.ParseUint(s[1:3], 16, 8)
+		return err == nil
+	}
+
+	// RFC 6570 section 2.3 permits a single dot between variable name characters.
+	validVar := func(v string) bool {
+		if v == "" || v[0] == '.' {
+			return false
+		}
+		for i := 0; i < len(v); i++ {
+			ch := v[i]
+			switch {
+			case ch >= 'a' && ch <= 'z', ch >= 'A' && ch <= 'Z', ch >= '0' && ch <= '9', ch == '_':
+			case ch == '.':
+				if i+1 == len(v) || v[i+1] == '.' {
+					return false
+				}
+			case ch == '%':
+				if !validEscape(v[i:]) {
+					return false
+				}
+				i += 2
 			default:
-				continue
+				return false
 			}
-			if got != want {
+		}
+		return true
+	}
+
+	validateExpr := func(s string) error {
+		if len(s) == 0 {
+			return LocalizableError("empty expression")
+		}
+		switch s[0] {
+		case '+', '#', '.', '/', ';', '?', '&':
+			s = s[1:]
+		}
+		for _, v := range strings.Split(s, ",") {
+			if before, after, found := strings.Cut(v, ":"); found {
+				if len(after) > 0 && after[0] == '0' {
+					return LocalizableError("leading zero in prefix length %q", after)
+				}
+				n, err := atoi(after)
+				if err != nil {
+					return LocalizableError("invalid prefix length %q", after)
+				}
+				if n < 1 || n > 9999 {
+					return LocalizableError("invalid prefix length %q", after)
+				}
+				v = before
+			} else {
+				v = strings.TrimSuffix(v, "*")
+			}
+			if !validVar(v) {
+				return LocalizableError("invalid varspec %q", v)
+			}
+		}
+		return nil
+	}
+
+	// RFC 6570 section 2.1 allows literal brackets and expressions in
+	// positions such as the port. Only an expanded template is a URL.
+	open := -1
+	for i, ch := range s {
+		switch ch {
+		case '{':
+			if open >= 0 {
 				return LocalizableError("nested curly braces")
 			}
-			want = !want
+			open = i
+		case '}':
+			if open < 0 {
+				return LocalizableError("no matching open brace")
+			}
+			if err := validateExpr(s[open+1 : i]); err != nil {
+				return err
+			}
+			open = -1
+		default:
+			if open == -1 {
+				if ch <= ' ' || unicode.IsControl(ch) || strings.ContainsRune("\"<>\\^\x60|", ch) {
+					return LocalizableError("invalid char %q in a literal", ch)
+				}
+				if ch == '%' && !validEscape(s[i:]) {
+					return LocalizableError("invalid percent escape in a literal")
+				}
+			}
 		}
-		if !want {
-			return LocalizableError("no matching closing brace")
-		}
+	}
+	if open >= 0 {
+		return LocalizableError("no matching closing brace")
 	}
 	return nil
 }
 
+// see https://datatracker.ietf.org/doc/html/rfc3339#appendix-A
 func validatePeriod(v any) error {
 	s, ok := v.(string)
 	if !ok {
 		return nil
 	}
 
-	slash := strings.IndexByte(s, '/')
-	if slash == -1 {
+	start, end, found := strings.Cut(s, "/")
+	if !found {
 		return LocalizableError("missing slash")
 	}
-
-	start, end := s[:slash], s[slash+1:]
 	if strings.HasPrefix(start, "P") {
 		if err := validateDuration(start); err != nil {
 			return LocalizableError("invalid start duration: %v", err)

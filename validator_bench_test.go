@@ -11,6 +11,7 @@ import (
 func BenchmarkValidateString(b *testing.B) {
 	sch := compileForTest(b, `{"type": "string", "minLength": 1}`)
 	b.ReportAllocs()
+	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		if err := sch.Validate("value"); err != nil {
 			b.Fatal(err)
@@ -70,6 +71,61 @@ func BenchmarkValidateNestedExtensions(b *testing.B) {
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
 				if err := root.Validate("x"); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+// Recursively validate each 'child' using a custom keyword. No errors or ValueLocation calls.
+func BenchmarkValidateNestedChildValue(b *testing.B) {
+	for _, depth := range []int{1, 32, 128, 256} {
+		b.Run(fmt.Sprint(depth), func(b *testing.B) {
+			root := compileForTest(b, `{"type":"object"}`)
+			path := []string{"child"}
+			root.Extensions = []jsonschema.SchemaExt{extFunc(func(ctx *jsonschema.ValidatorContext, v any) {
+				if next, ok := v.(map[string]any)["child"]; ok {
+					if err := ctx.Validate(root, next, path); err != nil {
+						ctx.AddErr(err)
+					}
+				}
+			})}
+			obj := map[string]any{}
+			for i := 0; i < depth; i++ {
+				obj = map[string]any{"child": obj}
+			}
+			if err := root.Validate(obj); err != nil {
+				b.Fatal(err)
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if err := root.Validate(obj); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+// BenchmarkValidateUniqueObjects covers the small pairwise check and the hash path.
+func BenchmarkValidateUniqueObjects(b *testing.B) {
+	sch := compileForTest(b, `{"uniqueItems":true}`)
+	for _, n := range []int{2, 4, 21} {
+		b.Run(fmt.Sprint(n), func(b *testing.B) {
+			items := make([]any, n)
+			for i := range items {
+				record := make(map[string]any, 10)
+				for j := 0; j < 10; j++ {
+					record[fmt.Sprintf("field%d", j)] = fmt.Sprintf("value%d-%d", i, j)
+				}
+				items[i] = record
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if err := sch.Validate(items); err != nil {
 					b.Fatal(err)
 				}
 			}

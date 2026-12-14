@@ -1,18 +1,18 @@
 # jsonschema
 
-A pb33f fork of [santhosh-tekuri/jsonschema](https://github.com/santhosh-tekuri/jsonschema), based on v6.0.3. The upstream Apache 2.0 license is retained.
+A pb33f fork of [santhosh-tekuri/jsonschema](https://github.com/santhosh-tekuri/jsonschema), synced through [54d7f09](https://github.com/santhosh-tekuri/jsonschema/commit/54d7f09f3ca9a8ebf31e837319b2ee081369c8f2). The upstream Apache 2.0 license is retained.
 
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](https://opensource.org/licenses/Apache-2.0)
 [![GoDoc](https://godoc.org/github.com/pb33f/jsonschema?status.svg)](https://pkg.go.dev/github.com/pb33f/jsonschema/v6)
 [![Go Report Card](https://goreportcard.com/badge/github.com/pb33f/jsonschema/v6)](https://goreportcard.com/report/github.com/pb33f/jsonschema/v6)
-[![Build Status](https://github.com/pb33f/jsonschema/actions/workflows/go.yaml/badge.svg?branch=main)](https://github.com/pb33f/jsonschema/actions/workflows/go.yaml)
+[![Build Status](https://github.com/pb33f/jsonschema/actions/workflows/build.yaml/badge.svg?branch=main)](https://github.com/pb33f/jsonschema/actions/workflows/build.yaml)
 [![codecov](https://codecov.io/gh/pb33f/jsonschema/branch/main/graph/badge.svg)](https://codecov.io/gh/pb33f/jsonschema/tree/main)
 
 see [godoc](https://pkg.go.dev/github.com/pb33f/jsonschema/v6) for examples
 
 ## Library Features
 
-- [x] pass [JSON-Schema-Test-Suite](https://github.com/json-schema-org/JSON-Schema-Test-Suite) excluding optional(compare with other impls at [bowtie](https://bowtie-json-schema.github.io/bowtie/#))
+- [x] Run the [JSON Schema Test Suite](https://github.com/json-schema-org/JSON-Schema-Test-Suite) across five drafts. The [test runner](suite_test.go) excludes internationalized email and hostname formats, full A-label validation, and selected optional regex and floating-point tests.
   - [x] [![draft-04](https://img.shields.io/endpoint?url=https://bowtie.report/badges/go-jsonschema/compliance/draft4.json)](https://bowtie.report/#/dialects/draft4)
   - [x] [![draft-06](https://img.shields.io/endpoint?url=https://bowtie.report/badges/go-jsonschema/compliance/draft6.json)](https://bowtie.report/#/dialects/draft6)
   - [x] [![draft-07](https://img.shields.io/endpoint?url=https://bowtie.report/badges/go-jsonschema/compliance/draft7.json)](https://bowtie.report/#/dialects/draft7)
@@ -54,7 +54,7 @@ see [godoc](https://pkg.go.dev/github.com/pb33f/jsonschema/v6) for examples
     - [x] basic
     - [x] detailed
 - [x] custom vocabulary
-    - enable via `$vocabulary` for draft >=2019-19
+    - enable via `$vocabulary` for draft >= 2019-09
     - enable via flag for draft <= 7
 - [x] mixed dialect support
 

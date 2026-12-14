@@ -24,6 +24,34 @@ func (k *InvalidJsonValue) LocalizedString(p *message.Printer) string {
 
 // --
 
+// DepthLimit reports an instance path deeper than 10,000 tokens.
+type DepthLimit struct{}
+
+func (*DepthLimit) KeywordPath() []string {
+	return nil
+}
+
+func (k *DepthLimit) LocalizedString(p *message.Printer) string {
+	return p.Sprintf("depth limit exceeded")
+}
+
+// --
+
+// LargeNumber reports a number that cannot be parsed for exact arithmetic.
+type LargeNumber struct {
+	Value any
+}
+
+func (*LargeNumber) KeywordPath() []string {
+	return nil
+}
+
+func (k *LargeNumber) LocalizedString(p *message.Printer) string {
+	return p.Sprintf("number too large to parse %v", k.Value)
+}
+
+// --
+
 type Schema struct {
 	Location string
 }

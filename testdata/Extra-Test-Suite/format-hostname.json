@@ -1,0 +1,37 @@
+{
+	"tests": [
+		{
+			"description": "hostname label prefixes",
+			"tags": [
+				"format-assertion"
+			],
+			"schema": {
+				"format": "hostname"
+			},
+			"tests": [
+				{
+					"description": "case-insensitive A-label prefix",
+					"data": "XN--9N2BP8Q.XN--9T4B11YI5A",
+					"valid": true
+				}
+			]
+		},
+		{
+			"description": "reserved hostname labels",
+			"compatibility": "7",
+			"tags": [
+				"format-assertion"
+			],
+			"schema": {
+				"format": "hostname"
+			},
+			"tests": [
+				{
+					"description": "reserved prefix in a later label",
+					"data": "www.ab--cd.example",
+					"valid": false
+				}
+			]
+		}
+	]
+}

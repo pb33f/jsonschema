@@ -241,3 +241,25 @@ func TestNonJSONResource(t *testing.T) {
 		t.Fatal("compile must fail")
 	}
 }
+
+func TestLetterPattern(t *testing.T) {
+	for _, test := range []struct{ pattern, match, miss string }{
+		{`^\p{Letter}\p{Letter}$`, "éA", "a1"},
+		{`^\\p{Letter}\p{Letter}$`, `\p{Letter}X`, "XX"},
+		{`^\Q\p{Letter}\E\p{Letter}$`, `\p{Letter}X`, "XX"},
+		{`^\p{Letter}+[\p{Letter}0-9]$`, "é2", "22"},
+	} {
+		c := jsonschema.NewCompiler()
+		if err := c.AddResource("schema.json", map[string]any{"pattern": test.pattern}); err != nil {
+			t.Fatal(err)
+		}
+		sch, err := c.Compile("schema.json")
+		if err != nil {
+			t.Errorf("%q: %v", test.pattern, err)
+			continue
+		}
+		if sch.Validate(test.match) != nil || sch.Validate(test.miss) == nil {
+			t.Errorf("%q should match %q and reject %q", test.pattern, test.match, test.miss)
+		}
+	}
+}

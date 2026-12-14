@@ -172,7 +172,13 @@ func (e *ValidationError) output(flatten, inRef bool, schemaURL, kwLoc string, p
 		}
 	}
 	if schemaURL != "" {
-		kwLoc += e.SchemaURL[len(schemaURL):]
+		if suffix, ok := strings.CutPrefix(e.SchemaURL, schemaURL); ok && (suffix == "" || strings.HasPrefix(suffix, "/")) {
+			kwLoc += suffix
+		} else {
+			// An extension can validate against a separately compiled resource.
+			// Its absolute keyword location identifies the target.
+			inRef = true
+		}
 		if ref, ok := e.ErrorKind.(*kind.Reference); ok {
 			kwLoc += jsonPtr(ref.KeywordPath())
 		}

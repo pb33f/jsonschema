@@ -3,6 +3,7 @@ package jsonschema
 import (
 	"fmt"
 	"regexp"
+	"regexp/syntax"
 	"slices"
 )
 
@@ -46,10 +47,9 @@ func (c *Compiler) DefaultDraft(d *Draft) {
 
 // AssertFormat always enables format assertions.
 //
-// Default Behavior:
-// for draft-07: enabled.
-// for draft/2019-09: disabled unless metaschema says `format` vocabulary is required.
-// for draft/2020-12: disabled unless metaschema says `format-assertion` vocabulary is required.
+// Drafts 4 through 7 enable assertions by default. The standard 2019-09
+// and 2020-12 dialects disable them. A custom metaschema enables them by
+// declaring format (2019-09) or format-assertion (2020-12), even with false.
 func (c *Compiler) AssertFormat() {
 	c.assertFormat = true
 }
@@ -70,8 +70,7 @@ func (c *Compiler) AssertContent() {
 //
 // NOTE:
 //   - "regex" format can not be overridden
-//   - format assertions are disabled for draft >= 2019-09
-//     see [Compiler.AssertFormat]
+//   - see [Compiler.AssertFormat] for when format assertions apply.
 func (c *Compiler) RegisterFormat(f *Format) {
 	if f.Name != "regex" {
 		c.formats[f.Name] = f
@@ -327,6 +326,20 @@ func (re RegexpEngine) validate(v any) error {
 	return err
 }
 
+// Older Go versions recognize the short Unicode class name only. Match
+// quoted text and escaped backslashes as whole tokens to preserve literals.
+var letterTokens = regexp.MustCompile(`(?s)\\Q.*?(?:\\E|$)|\\\\|\\p\{Letter\}`)
+
 func goRegexpCompile(s string) (Regexp, error) {
-	return regexp.Compile(s)
+	re, err := regexp.Compile(s)
+	if e, ok := err.(*syntax.Error); ok && e.Expr == `\p{Letter}` {
+		s = letterTokens.ReplaceAllStringFunc(s, func(token string) string {
+			if token == `\p{Letter}` {
+				return `\pL`
+			}
+			return token
+		})
+		return regexp.Compile(s)
+	}
+	return re, err
 }

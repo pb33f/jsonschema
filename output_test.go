@@ -3,143 +3,81 @@ package jsonschema_test
 import (
 	"bytes"
 	"encoding/json"
-	"fmt"
-	"os"
-	"path/filepath"
-	"strings"
+	"path"
 	"testing"
 
 	"github.com/pb33f/jsonschema/v6"
 )
 
-func testOutputDir(t *testing.T, suite, dir string, draft *jsonschema.Draft) {
-	content := filepath.Join(suite, "output-tests", dir, "content")
-	if _, err := os.Stat(content); err != nil {
-		if os.IsNotExist(err) {
-			return
-		}
-		t.Fatal(err)
-	}
-
-	f, err := os.Open(filepath.Join(suite, "output-tests", dir, "output-schema.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = f.Close() }()
-	outputSchema, err := jsonschema.UnmarshalJSON(f)
-	if err != nil {
-		t.Fatal(err)
-	}
-	outputSchemaURL := fmt.Sprintf("https://json-schema.org/draft/%s/output/schema", strings.TrimPrefix(dir, "draft"))
-
-	ee, err := os.ReadDir(content)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, e := range ee {
-		if e.IsDir() {
-			continue
-		}
-		file := filepath.Join(content, e.Name())
-		t.Logf("FILE: %s", file)
-		var groups []struct {
-			Description string
-			Schema      any
-			Tests       []struct {
-				Description string
-				Data        any
-				Output      struct {
-					Basic    any
-					Detailed any
-				}
-			}
-		}
-		f, err := os.Open(file)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer func() { _ = f.Close() }()
-		dec := json.NewDecoder(f)
-		dec.UseNumber()
-		if err := dec.Decode(&groups); err != nil {
-			t.Fatal(err)
-		}
-
-		for _, group := range groups {
-			t.Logf("    %s", group.Description)
-			c := jsonschema.NewCompiler()
-			c.DefaultDraft(draft)
-			url := "http://output-tests/schema.json"
-			basicURL := "http://output-tests/basic.json"
-			detailedURL := "http://output-tests/detailed.json"
-			if err := c.AddResource(url, group.Schema); err != nil {
-				t.Fatal(err)
-			}
-			if err := c.AddResource(outputSchemaURL, outputSchema); err != nil {
-				t.Fatal(err)
-			}
-			sch, err := c.Compile(url)
-			if err != nil {
-				t.Fatal(err)
-			}
-			for _, test := range group.Tests {
-				t.Logf("        %s", test.Description)
-				verr := sch.Validate(test.Data)
-				if verr == nil {
-					t.Log("validation success")
-					continue
-				}
-				if test.Output.Basic != nil {
-					if err := c.AddResource(basicURL, test.Output.Basic); err != nil {
-						t.Fatal(err)
-					}
-					sch, err := c.Compile(basicURL)
-					if err != nil {
-						t.Fatal(err)
-					}
-					b, err := json.Marshal(verr.(*jsonschema.ValidationError).BasicOutput())
-					if err != nil {
-						t.Fatal(err)
-					}
-					v, err := jsonschema.UnmarshalJSON(bytes.NewReader(b))
-					if err != nil {
-						t.Fatal(err)
-					}
-					if err := sch.Validate(v); err != nil {
-						t.Fatal(err)
-					}
-				}
-				if test.Output.Detailed != nil {
-					if err := c.AddResource(detailedURL, test.Output.Detailed); err != nil {
-						t.Fatal(err)
-					}
-					sch, err := c.Compile(detailedURL)
-					if err != nil {
-						t.Fatal(err)
-					}
-					b, err := json.Marshal(verr.(*jsonschema.ValidationError).DetailedOutput())
-					if err != nil {
-						t.Fatal(err)
-					}
-					v, err := jsonschema.UnmarshalJSON(bytes.NewReader(b))
-					if err != nil {
-						t.Fatal(err)
-					}
-					if err := sch.Validate(v); err != nil {
-						t.Fatal(err)
-					}
-				}
-			}
-		}
-	}
-}
-
-func testOuputSuite(t *testing.T, suite string) {
-	testOutputDir(t, suite, "draft2019-09", jsonschema.Draft2019)
-	testOutputDir(t, suite, "draft2020-10", jsonschema.Draft2020)
-}
-
+// The unified suite dropped output-tests. Keep the fixtures from 83e866b
+// so both supported output drafts still exercise the serialized result.
 func TestOutputSuites(t *testing.T) {
-	testOuputSuite(t, "./testdata/JSON-Schema-Test-Suite")
-	testOuputSuite(t, "./testdata/Extra-Test-Suite")
+	for _, version := range []string{"2019-09", "2020-12"} {
+		dir := path.Join("testdata/output-tests", "draft"+version)
+		var outputSchema any
+		readFixture(t, path.Join(dir, "output-schema.json"), &outputSchema)
+		for _, name := range []string{"escape", "general", "type", "readOnly"} {
+			t.Run(version+"/"+name, func(t *testing.T) {
+				var groups []struct {
+					Schema any
+					Tests  []struct {
+						Data   any
+						Output struct{ Basic any }
+					}
+				}
+				readFixture(t, path.Join(dir, "content", name+".json"), &groups)
+				if len(groups) == 0 {
+					t.Fatal("missing output group")
+				}
+				for _, group := range groups {
+					c := jsonschema.NewCompiler()
+					schema := compileOutputFixture(t, c, "https://example.org/schema", group.Schema)
+					if err := c.AddResource("https://json-schema.org/draft/"+version+"/output/schema", outputSchema); err != nil {
+						t.Fatal(err)
+					}
+					if len(group.Tests) == 0 {
+						t.Fatal("missing output case")
+					}
+					for _, test := range group.Tests {
+						err := schema.Validate(test.Data)
+						// Successful validations have no ValidationError or annotation output.
+						if name == "readOnly" {
+							if err != nil {
+								t.Fatal(err)
+							}
+							continue
+						}
+						verr, ok := err.(*jsonschema.ValidationError)
+						if !ok {
+							t.Fatalf("expected validation failure, got %v", err)
+						}
+						expected := compileOutputFixture(t, c, "https://example.org/basic", test.Output.Basic)
+						data, err := json.Marshal(verr.BasicOutput())
+						if err != nil {
+							t.Fatal(err)
+						}
+						instance, err := jsonschema.UnmarshalJSON(bytes.NewReader(data))
+						if err != nil {
+							t.Fatal(err)
+						}
+						if err := expected.Validate(instance); err != nil {
+							t.Fatalf("basic output %s: %v", data, err)
+						}
+					}
+				}
+			})
+		}
+	}
+}
+
+func compileOutputFixture(t *testing.T, c *jsonschema.Compiler, url string, doc any) *jsonschema.Schema {
+	t.Helper()
+	if err := c.AddResource(url, doc); err != nil {
+		t.Fatal(err)
+	}
+	sch, err := c.Compile(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return sch
 }

@@ -1,0 +1,50 @@
+{
+  "tests": [
+    {
+      "description": "URI authority delimiters before percent decoding",
+      "tags": ["format-assertion"],
+      "schema": { "format": "uri" },
+      "tests": [
+        { "description": "raw brackets in a concrete URI path", "data": "https://example.org/a/[b]/c", "valid": false },
+        { "description": "encoded at-sign in user name", "data": "https://alice%40example.com@example.org/", "valid": true },
+        { "description": "extra raw delimiter after a colon", "data": "https://a:b@c@example.org/", "valid": false },
+        { "description": "at-signs outside the authority", "data": "https://a@example.org/@x?q=@y#@z", "valid": true },
+        { "description": "query immediately after host", "data": "https://a@example.org?q=@x", "valid": true },
+        { "description": "fragment immediately after host", "data": "https://a@example.org#@x", "valid": true }
+      ]
+    },
+    {
+      "description": "authority in a relative reference",
+      "compatibility": "6",
+      "tags": ["format-assertion"],
+      "schema": { "format": "uri-reference" },
+      "tests": [
+        { "description": "encoded at-sign", "data": "//a%40b@example.org", "valid": true },
+        { "description": "two raw at-signs", "data": "//a@b@example.org", "valid": false }
+      ]
+    },
+    {
+      "description": "URI template variables and expression boundaries",
+      "compatibility": "6",
+      "tags": ["format-assertion"],
+      "schema": { "format": "uri-template" },
+      "tests": [
+        { "description": "port expression", "data": "https://example.org:{port}/", "valid": true },
+        { "description": "literal square brackets", "data": "https://example.org/a/[b]/{id}", "valid": true },
+        { "description": "literal control", "data": "/a\n{var}", "valid": false },
+        { "description": "literal backslash", "data": "/a\\{var}", "valid": false },
+        { "description": "literal vertical bar", "data": "/a|{var}", "valid": false },
+        { "description": "underscores in variable names", "data": "/users/{user_id}{?_cursor}", "valid": true },
+        { "description": "incomplete escape before expression", "data": "a%4{var}", "valid": false },
+        { "description": "complete escape before expression", "data": "a%41{var}", "valid": true },
+        { "description": "malformed escape in query", "data": "/?a=%zz{var}", "valid": false },
+        { "description": "truncated escape at end", "data": "{var}%", "valid": false },
+        { "description": "unclosed first expression", "data": "{id", "valid": false },
+        { "description": "nested first expression", "data": "{{id}", "valid": false },
+        { "description": "unsigned prefix only", "data": "{id:+2}", "valid": false },
+        { "description": "explode before prefix", "data": "{id*:2}", "valid": false },
+        { "description": "a leading dot after a query operator", "data": "{?.id}", "valid": false }
+      ]
+    }
+  ]
+}

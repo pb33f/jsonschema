@@ -2,6 +2,7 @@ package jsonschema_test
 
 import (
 	"errors"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -176,5 +177,109 @@ func TestValidate_AdditionalPropertiesUnderNot(t *testing.T) {
 	}
 	if err := sch.Validate(map[string]any{"a": 1}); err == nil {
 		t.Fatal("an object without extra properties passed not")
+	}
+}
+
+// A helper written for v6 can receive the context by value.
+func TestValidate_ContextCopiesShareErrors(t *testing.T) {
+	requireID := func(ctx jsonschema.ValidatorContext, obj map[string]any) {
+		if _, ok := obj["id"]; !ok {
+			ctx.AddError(&kind.Required{Missing: []string{"id"}})
+		}
+	}
+	sch := compileForTest(t, `{"type":"object"}`)
+	sch.Extensions = []jsonschema.SchemaExt{extFunc(func(ctx *jsonschema.ValidatorContext, v any) {
+		requireID(*ctx, v.(map[string]any))
+	})}
+	if err := sch.Validate(map[string]any{"id": 1}); err != nil {
+		t.Fatal(err)
+	}
+	var err *jsonschema.ValidationError
+	if !errors.As(sch.Validate(map[string]any{}), &err) || len(err.Causes) != 1 {
+		t.Fatalf("missing id should produce one error, got %v", err)
+	}
+	required, ok := err.Causes[0].ErrorKind.(*kind.Required)
+	if !ok || !slices.Equal(required.Missing, []string{"id"}) {
+		t.Fatalf("expected missing id, got %v", err)
+	}
+}
+
+func TestValidate_ConcurrentContextCopies(t *testing.T) {
+	root := compileForTest(t, `{"unevaluatedProperties":false,"unevaluatedItems":false}`)
+	root.Extensions = []jsonschema.SchemaExt{extFunc(func(ctx *jsonschema.ValidatorContext, v any) {
+		var wg sync.WaitGroup
+		for i, key := range []string{"id", "name"} {
+			wg.Add(1)
+			go func(c jsonschema.ValidatorContext, i int, key string) {
+				defer wg.Done()
+				c.EvaluatedProp(key)
+				c.EvaluatedItem(i)
+				if _, ok := v.(string); ok {
+					c.AddErrors(nil, &kind.Required{Missing: []string{key}})
+				}
+			}(*ctx, i, key)
+		}
+		wg.Wait()
+	})}
+	for _, v := range []any{map[string]any{"id": 1, "name": "n"}, []any{1, "n"}} {
+		if err := root.Validate(v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, v := range []any{map[string]any{"extra": 1}, []any{1, "n", "extra"}} {
+		if err := root.Validate(v); err == nil {
+			t.Fatalf("unexpected success for %v", v)
+		}
+	}
+	var err *jsonschema.ValidationError
+	if !errors.As(root.Validate("invalid"), &err) || len(err.Causes) != 2 {
+		t.Fatalf("expected two reported errors, got %v", err)
+	}
+}
+
+// Alternate built-in traversal with same-value and multi-token extension calls.
+func TestValidate_ExtensionPathSegments(t *testing.T) {
+	root := compileForTest(t, `{"properties":{"data":{"type":"object"}}}`)
+	item := compileForTest(t, `{"properties":{"name":{"type":"string"}}}`)
+	check := compileForTest(t, `{"minLength":3}`)
+	want := []string{"data", "rows", "0", "name"}
+	root.Properties["data"].Extensions = []jsonschema.SchemaExt{extFunc(func(ctx *jsonschema.ValidatorContext, v any) {
+		path := []string{"rows", "0"}
+		row := v.(map[string]any)["rows"].([]any)[0]
+		err := ctx.Validate(item, row, path)
+		path[0] = "reused"
+		ctx.AddErr(err)
+	})}
+	item.Properties["name"].Extensions = []jsonschema.SchemaExt{extFunc(func(ctx *jsonschema.ValidatorContext, v any) {
+		path := ctx.ValueLocation()
+		if !slices.Equal(path, want) {
+			t.Fatalf("got path %v, want %v", path, want)
+		}
+		path[0] = "local"
+		ctx.AddErr(ctx.Validate(check, v, nil))
+	})}
+	instance := map[string]any{"data": map[string]any{"rows": []any{map[string]any{"name": "x"}}}}
+	var err *jsonschema.ValidationError
+	if !errors.As(root.Validate(instance), &err) || len(err.Causes) != 1 || !slices.Equal(err.Causes[0].InstanceLocation, want) {
+		t.Fatalf("wrong nested error location: %v", err)
+	}
+}
+
+func TestValidate_ExtensionPathDepthLimit(t *testing.T) {
+	root := compileForTest(t, `{"type":"object"}`)
+	leaf := compileForTest(t, `true`)
+	root.Extensions = []jsonschema.SchemaExt{extFunc(func(ctx *jsonschema.ValidatorContext, v any) {
+		path := make([]string, 10001)
+		if err := ctx.Validate(leaf, nil, path[:10000]); err != nil {
+			t.Fatalf("at limit: %v", err)
+		}
+		ctx.AddErr(ctx.Validate(leaf, nil, path))
+	})}
+	var err *jsonschema.ValidationError
+	if !errors.As(root.Validate(map[string]any{}), &err) || len(err.Causes) != 1 {
+		t.Fatalf("expected depth error, got %v", err)
+	}
+	if _, ok := err.Causes[0].ErrorKind.(*kind.DepthLimit); !ok || len(err.Causes[0].InstanceLocation) != 10001 {
+		t.Fatal("expected an over-limit path at depth 10001")
 	}
 }

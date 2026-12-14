@@ -13,24 +13,31 @@ import (
 	"golang.org/x/text/message"
 )
 
+// Validate checks v against the schema and returns a *ValidationError on failure.
 func (sch *Schema) Validate(v any) error {
-	return sch.validate(v, nil, nil, nil, false, nil)
+	return sch.validate(v, nil, nil)
 }
 
-func (sch *Schema) validate(v any, regexpEngine RegexpEngine, meta *Schema, resources map[jsonPointer]*resource, assertVocabs bool, vocabularies map[string]*Vocabulary) error {
+// metaOptions is shared by all validators for one schema compilation.
+// Ordinary instance validation does not need compiler state.
+type metaOptions struct {
+	regexpEngine RegexpEngine
+	resources    map[jsonPointer]*resource
+	assertVocabs bool
+	vocabularies map[string]*Vocabulary
+}
+
+func (sch *Schema) validate(v any, meta *Schema, opts *metaOptions) error {
 	vd := validator{
-		v:            v,
-		vloc:         make([]string, 0, 8),
-		sch:          sch,
-		scp:          &scope{sch: sch},
-		uneval:       unevalFrom(v, sch, false),
-		errors:       nil,
-		boolResult:   false,
-		regexpEngine: regexpEngine,
-		meta:         meta,
-		resources:    resources,
-		assertVocabs: assertVocabs,
-		vocabularies: vocabularies,
+		v:          v,
+		vloc:       make([]string, 0, 8),
+		sch:        sch,
+		scp:        &scope{sch: sch},
+		uneval:     unevalFrom(v, sch, false),
+		errors:     nil,
+		boolResult: false,
+		meta:       meta,
+		opts:       opts,
 	}
 	if _, err := vd.validate(); err != nil {
 		verr := err.(*ValidationError)
@@ -52,23 +59,23 @@ func (sch *Schema) validate(v any, regexpEngine RegexpEngine, meta *Schema, reso
 }
 
 type validator struct {
-	v            any
-	vloc         []string
-	sch          *Schema
-	scp          *scope
-	uneval       *uneval
-	errors       []*ValidationError
-	boolResult   bool // is interested to know valid or not (but not actuall error)
-	regexpEngine RegexpEngine
-
-	// meta validation
-	meta         *Schema                   // set only when validating with metaschema
-	resources    map[jsonPointer]*resource // resources which should be validated with their dialect
-	assertVocabs bool
-	vocabularies map[string]*Vocabulary
+	v          any
+	vloc       []string   // tokens since the last extension boundary
+	prefix     *validator // immutable parent path across extension calls
+	sch        *Schema
+	scp        *scope
+	uneval     *uneval
+	errors     []*ValidationError
+	limit      *ValidationError // depth stops traversal, numeric comparisons can remain undecided
+	boolResult bool             // only validity is needed
+	meta       *Schema          // active metaschema, which can change across resources
+	opts       *metaOptions
 }
 
 func (vd *validator) validate() (*uneval, error) {
+	if vd.scp.depth > 10000 {
+		return nil, vd.error(&kind.DepthLimit{})
+	}
 	s := vd.sch
 	v := vd.v
 
@@ -115,20 +122,23 @@ func (vd *validator) validate() (*uneval, error) {
 
 	// enum --
 	if s.Enum != nil {
-		matched := s.Enum.types.contains(typeOf(v))
-		if matched {
-			matched = false
+		var pending ErrorKind
+		matched := false
+		if s.Enum.types.contains(t) {
 			for _, item := range s.Enum.Values {
-				ok, k := equals(v, item)
-				if k != nil {
-					return nil, vd.error(k)
-				} else if ok {
+				if equal, err := equals(v, item); equal {
 					matched = true
 					break
+				} else if err != nil {
+					// A later enum member can still establish a match.
+					pending = err
 				}
 			}
 		}
 		if !matched {
+			if pending != nil {
+				return nil, vd.error(pending)
+			}
 			return nil, vd.error(&kind.Enum{Got: v, Want: s.Enum.Values})
 		}
 	}
@@ -136,8 +146,8 @@ func (vd *validator) validate() (*uneval, error) {
 	// format --
 	if s.Format != nil {
 		var err error
-		if s.Format.Name == "regex" && vd.regexpEngine != nil {
-			err = vd.regexpEngine.validate(v)
+		if s.Format.Name == "regex" && vd.opts != nil && vd.opts.regexpEngine != nil {
+			err = vd.opts.regexpEngine.validate(v)
 		} else {
 			err = s.Format.Validate(v)
 		}
@@ -152,8 +162,8 @@ func (vd *validator) validate() (*uneval, error) {
 		if s.DraftVersion < 2019 {
 			return vd.uneval, err
 		}
-		if err != nil {
-			vd.addErr(err)
+		if vd.addErr(err) {
+			return nil, err
 		}
 	}
 
@@ -170,20 +180,25 @@ func (vd *validator) validate() (*uneval, error) {
 	}
 
 	if len(vd.errors) == 0 || !vd.boolResult {
-		if s.DraftVersion >= 2019 {
+		if s.DraftVersion >= 2019 && !vd.depthExceeded() {
 			vd.validateRefs()
 		}
-		vd.condValidate()
-
-		if len(s.Extensions) > 0 {
+		if !vd.depthExceeded() {
+			vd.condValidate()
+		}
+		if len(s.Extensions) > 0 && !vd.depthExceeded() {
 			vd.extValidate(v)
 		}
-
-		if s.DraftVersion >= 2019 {
+		if s.DraftVersion >= 2019 && vd.limit == nil {
 			vd.unevalValidate()
 		}
 	}
 
+	// Sibling keywords form a conjunction. A definite mismatch decides it
+	// even when another comparison could not represent its number.
+	if vd.limit != nil && (len(vd.errors) == 0 || vd.depthExceeded()) {
+		return nil, vd.limit
+	}
 	switch len(vd.errors) {
 	case 0:
 		return vd.uneval, nil
@@ -199,11 +214,21 @@ func (vd *validator) validate() (*uneval, error) {
 // extValidate runs schema extensions against a heap copy of the validator, so
 // that the validator itself never escapes and can live on the stack.
 func (vd *validator) extValidate(v any) {
-	ctx := &ValidatorContext{vd: *vd}
-	for _, ext := range vd.sch.Extensions {
-		ext.Validate(ctx, v)
+	// Allocate the handle and its shared state together, once per callback group.
+	var extCtx struct {
+		ctx   ValidatorContext
+		state extensionState
 	}
-	vd.errors = ctx.vd.errors
+	extCtx.state.vd = *vd
+	extCtx.ctx.extensionState = &extCtx.state
+	for _, ext := range vd.sch.Extensions {
+		ext.Validate(&extCtx.ctx, v)
+		if extCtx.state.vd.depthExceeded() {
+			break
+		}
+	}
+	vd.limit = extCtx.state.vd.limit
+	vd.errors = extCtx.state.vd.errors
 }
 
 func (vd *validator) objValidate(obj map[string]any) {
@@ -243,7 +268,9 @@ func (vd *validator) objValidate(obj map[string]any) {
 					vd.addError(&kind.Dependency{Prop: pname, Missing: missing})
 				}
 			case *Schema:
-				vd.addErr(vd.validateSelf(dep, "", false))
+				if vd.addErr(vd.validateSelf(dep, "", false)) {
+					return
+				}
 			}
 		}
 	}
@@ -258,14 +285,18 @@ func (vd *validator) objValidate(obj map[string]any) {
 		// properties --
 		if sch, ok := s.Properties[pname]; ok {
 			evaluated = true
-			vd.addErr(vd.validateVal(sch, pvalue, pname))
+			if vd.addErr(vd.validateVal(sch, pvalue, pname)) {
+				return
+			}
 		}
 
 		// patternProperties --
 		for regex, sch := range s.PatternProperties {
 			if regex.MatchString(pname) {
 				evaluated = true
-				vd.addErr(vd.validateVal(sch, pvalue, pname))
+				if vd.addErr(vd.validateVal(sch, pvalue, pname)) {
+					return
+				}
 			}
 		}
 
@@ -282,7 +313,9 @@ func (vd *validator) objValidate(obj map[string]any) {
 					additionalPros = append(additionalPros, pname)
 				}
 			case *Schema:
-				vd.addErr(vd.validateVal(additional, pvalue, pname))
+				if vd.addErr(vd.validateVal(additional, pvalue, pname)) {
+					return
+				}
 			}
 		}
 
@@ -303,18 +336,11 @@ func (vd *validator) objValidate(obj map[string]any) {
 	// propertyNames --
 	if s.PropertyNames != nil {
 		for pname := range obj {
-			sch, meta, resources := s.PropertyNames, vd.meta, vd.resources
-			res := vd.metaResource(sch)
-			if res != nil {
-				meta = res.dialect.getSchema(vd.assertVocabs, vd.vocabularies)
-				sch = meta
-			}
-			if err := sch.validate(pname, vd.regexpEngine, meta, resources, vd.assertVocabs, vd.vocabularies); err != nil {
-				verr := err.(*ValidationError)
-				verr.InstanceLocation = vd.instanceLocation()
-				verr.SchemaURL = s.PropertyNames.Location
-				verr.ErrorKind = &kind.PropertyNames{Property: pname}
-				vd.addErr(verr)
+			sch, meta := vd.schemaFor(s.PropertyNames)
+			if err := sch.validate(pname, meta, vd.opts); err != nil {
+				if vd.addNestedError(err, s.PropertyNames.Location, &kind.PropertyNames{Property: pname}) {
+					return
+				}
 			}
 		}
 	}
@@ -326,7 +352,9 @@ func (vd *validator) objValidate(obj map[string]any) {
 	// dependentSchemas --
 	for pname, sch := range s.DependentSchemas {
 		if _, ok := obj[pname]; ok {
-			vd.addErr(vd.validateSelf(sch, "", false))
+			if vd.addErr(vd.validateSelf(sch, "", false)) {
+				return
+			}
 		}
 	}
 
@@ -374,13 +402,17 @@ func (vd *validator) arrValidate(arr []any) {
 		switch items := s.Items.(type) {
 		case *Schema:
 			for i, item := range arr {
-				vd.addErr(vd.validateVal(items, item, strconv.Itoa(i)))
+				if vd.addErr(vd.validateVal(items, item, strconv.Itoa(i))) {
+					return
+				}
 			}
 			evaluated = len(arr)
 		case []*Schema:
 			min := minInt(len(arr), len(items))
 			for i, item := range arr[:min] {
-				vd.addErr(vd.validateVal(items[i], item, strconv.Itoa(i)))
+				if vd.addErr(vd.validateVal(items[i], item, strconv.Itoa(i))) {
+					return
+				}
 			}
 			evaluated = min
 		}
@@ -394,7 +426,9 @@ func (vd *validator) arrValidate(arr []any) {
 				}
 			case *Schema:
 				for i, item := range arr[evaluated:] {
-					vd.addErr(vd.validateVal(additional, item, strconv.Itoa(evaluated+i)))
+					if vd.addErr(vd.validateVal(additional, item, strconv.Itoa(evaluated+i))) {
+						return
+					}
 				}
 			}
 		}
@@ -403,30 +437,62 @@ func (vd *validator) arrValidate(arr []any) {
 
 		// prefixItems --
 		for i, item := range arr[:evaluated] {
-			vd.addErr(vd.validateVal(s.PrefixItems[i], item, strconv.Itoa(i)))
+			if vd.addErr(vd.validateVal(s.PrefixItems[i], item, strconv.Itoa(i))) {
+				return
+			}
 		}
 
 		// items2020 --
 		if s.Items2020 != nil {
 			for i, item := range arr[evaluated:] {
-				vd.addErr(vd.validateVal(s.Items2020, item, strconv.Itoa(evaluated+i)))
+				if vd.addErr(vd.validateVal(s.Items2020, item, strconv.Itoa(evaluated+i))) {
+					return
+				}
 			}
 		}
 	}
 
 	// contains --
 	if s.Contains != nil {
+		var pending pendingNumbers
 		var errors []*ValidationError
 		var matched []int
 
 		for i, item := range arr {
 			if err := vd.validateVal(s.Contains, item, strconv.Itoa(i)); err != nil {
+				if pending.record(err) {
+					if _, tracked := vd.uneval.items[i]; tracked {
+						vd.uneval.markUncertain(strconv.Itoa(i), pending.err)
+					}
+					continue
+				}
+				if vd.stopOnLimit(err) {
+					return
+				}
 				errors = append(errors, err.(*ValidationError))
 			} else {
 				matched = append(matched, i)
 				if s.DraftVersion >= 2020 {
 					delete(vd.uneval.items, i)
 				}
+			}
+		}
+
+		// Unknown matches matter only if they could cross a count boundary.
+		if pending.err != nil {
+			minimum := 1
+			if s.MinContains != nil {
+				minimum = *s.MinContains
+			}
+			maximum := len(arr)
+			if s.MaxContains != nil {
+				maximum = *s.MaxContains
+			}
+			known, possible := len(matched), len(matched)+pending.count
+			canMatch := minimum <= maximum && known <= maximum && possible >= minimum
+			if canMatch && (known < minimum || possible > maximum) {
+				vd.limit = pending.err
+				return
 			}
 		}
 
@@ -518,18 +584,9 @@ func (vd *validator) strValidate(str string) {
 	}
 
 	if deserialized != nil && s.ContentSchema != nil {
-		sch, meta, resources := s.ContentSchema, vd.meta, vd.resources
-		res := vd.metaResource(sch)
-		if res != nil {
-			meta = res.dialect.getSchema(vd.assertVocabs, vd.vocabularies)
-			sch = meta
-		}
-		if err = sch.validate(*deserialized, vd.regexpEngine, meta, resources, vd.assertVocabs, vd.vocabularies); err != nil {
-			verr := err.(*ValidationError)
-			verr.InstanceLocation = vd.instanceLocation()
-			verr.SchemaURL = s.Location
-			verr.ErrorKind = &kind.ContentSchema{}
-			vd.addErr(verr)
+		sch, meta := vd.schemaFor(s.ContentSchema)
+		if err = sch.validate(*deserialized, meta, vd.opts); err != nil {
+			vd.addNestedError(err, s.Location, &kind.ContentSchema{})
 		}
 	}
 }
@@ -537,38 +594,41 @@ func (vd *validator) strValidate(str string) {
 func (vd *validator) numValidate(v any) {
 	s := vd.sch
 
-	var numVal *big.Rat
-	num := func() *big.Rat {
-		if numVal == nil {
-			numVal, _ = new(big.Rat).SetString(fmt.Sprintf("%v", v))
-		}
-		return numVal
+	if s.Minimum == nil && s.Maximum == nil &&
+		s.ExclusiveMinimum == nil && s.ExclusiveMaximum == nil &&
+		s.MultipleOf == nil {
+		return
+	}
+	num, ok := new(big.Rat).SetString(fmt.Sprintf("%v", v))
+	if !ok {
+		vd.addError(&kind.LargeNumber{Value: v})
+		return
 	}
 
 	// minimum --
-	if s.Minimum != nil && num().Cmp(s.Minimum) < 0 {
-		vd.addError(&kind.Minimum{Got: num(), Want: s.Minimum})
+	if s.Minimum != nil && num.Cmp(s.Minimum) < 0 {
+		vd.addError(&kind.Minimum{Got: num, Want: s.Minimum})
 	}
 
 	// maximum --
-	if s.Maximum != nil && num().Cmp(s.Maximum) > 0 {
-		vd.addError(&kind.Maximum{Got: num(), Want: s.Maximum})
+	if s.Maximum != nil && num.Cmp(s.Maximum) > 0 {
+		vd.addError(&kind.Maximum{Got: num, Want: s.Maximum})
 	}
 
 	// exclusiveMinimum
-	if s.ExclusiveMinimum != nil && num().Cmp(s.ExclusiveMinimum) <= 0 {
-		vd.addError(&kind.ExclusiveMinimum{Got: num(), Want: s.ExclusiveMinimum})
+	if s.ExclusiveMinimum != nil && num.Cmp(s.ExclusiveMinimum) <= 0 {
+		vd.addError(&kind.ExclusiveMinimum{Got: num, Want: s.ExclusiveMinimum})
 	}
 
 	// exclusiveMaximum
-	if s.ExclusiveMaximum != nil && num().Cmp(s.ExclusiveMaximum) >= 0 {
-		vd.addError(&kind.ExclusiveMaximum{Got: num(), Want: s.ExclusiveMaximum})
+	if s.ExclusiveMaximum != nil && num.Cmp(s.ExclusiveMaximum) >= 0 {
+		vd.addError(&kind.ExclusiveMaximum{Got: num, Want: s.ExclusiveMaximum})
 	}
 
 	// multipleOf
 	if s.MultipleOf != nil {
-		if q := new(big.Rat).Quo(num(), s.MultipleOf); !q.IsInt() {
-			vd.addError(&kind.MultipleOf{Got: num(), Want: s.MultipleOf})
+		if q := new(big.Rat).Quo(num, s.MultipleOf); !q.IsInt() {
+			vd.addError(&kind.MultipleOf{Got: num, Want: s.MultipleOf})
 		}
 	}
 }
@@ -578,16 +638,30 @@ func (vd *validator) condValidate() {
 
 	// not --
 	if s.Not != nil {
-		if vd.validateSelf(s.Not, "", true) == nil {
+		// A negated schema never contributes evaluation annotations.
+		negated := *vd
+		negated.uneval = emptyUneval
+		err := negated.validateSelf(s.Not, "", true)
+		if vd.stopOnLimit(err) {
+			return
+		}
+		if err == nil {
 			vd.addError(&kind.Not{})
 		}
 	}
 
 	// allOf --
 	if len(s.AllOf) > 0 {
+		var pending pendingNumbers
 		var errors []*ValidationError
 		for _, sch := range s.AllOf {
 			if err := vd.validateSelf(sch, "", false); err != nil {
+				if pending.record(err) {
+					continue
+				}
+				if vd.stopOnLimit(err) {
+					return
+				}
 				errors = append(errors, err.(*ValidationError))
 				if vd.boolResult {
 					break
@@ -596,15 +670,25 @@ func (vd *validator) condValidate() {
 		}
 		if len(errors) != 0 {
 			vd.addErrors(errors, &kind.AllOf{})
+		} else if pending.err != nil {
+			vd.limit = pending.err
+			return
 		}
 	}
 
 	// anyOf
 	if len(s.AnyOf) > 0 {
 		var matched bool
+		var pending pendingNumbers
 		var errors []*ValidationError
 		for _, sch := range s.AnyOf {
 			if err := vd.validateSelf(sch, "", false); err != nil {
+				if pending.record(err) {
+					continue
+				}
+				if vd.stopOnLimit(err) {
+					return
+				}
 				errors = append(errors, err.(*ValidationError))
 			} else {
 				matched = true
@@ -614,6 +698,10 @@ func (vd *validator) condValidate() {
 				}
 			}
 		}
+		if pending.err != nil && !matched {
+			vd.limit = pending.err
+			return
+		}
 		if !matched {
 			vd.addErrors(errors, &kind.AnyOf{})
 		}
@@ -622,9 +710,16 @@ func (vd *validator) condValidate() {
 	// oneOf
 	if len(s.OneOf) > 0 {
 		var matched = -1
+		var pending pendingNumbers
 		var errors []*ValidationError
 		for i, sch := range s.OneOf {
 			if err := vd.validateSelf(sch, "", matched != -1); err != nil {
+				if pending.record(err) {
+					continue
+				}
+				if vd.stopOnLimit(err) {
+					return
+				}
 				if matched == -1 {
 					errors = append(errors, err.(*ValidationError))
 				}
@@ -632,10 +727,16 @@ func (vd *validator) condValidate() {
 				if matched == -1 {
 					matched = i
 				} else {
+					// Two known matches already rule out exactly one.
+					pending.err = nil
 					vd.addError(&kind.OneOf{Subschemas: []int{matched, i}})
 					break
 				}
 			}
+		}
+		if pending.err != nil {
+			vd.limit = pending.err
+			return
 		}
 		if matched == -1 {
 			vd.addErrors(errors, &kind.OneOf{Subschemas: nil})
@@ -644,7 +745,15 @@ func (vd *validator) condValidate() {
 
 	// if, then, else --
 	if s.If != nil {
-		if vd.validateSelf(s.If, "", true) == nil {
+		// A conditional with no constraints can only contribute annotations.
+		if vd.uneval.isEmpty() && acceptsAll(s.Then) && acceptsAll(s.Else) {
+			return
+		}
+		err := vd.validateSelf(s.If, "", true)
+		if vd.stopOnLimit(err) {
+			return
+		}
+		if err == nil {
 			if s.Then != nil {
 				vd.addErr(vd.validateSelf(s.Then, "", false))
 			}
@@ -654,6 +763,25 @@ func (vd *validator) condValidate() {
 	}
 }
 
+func acceptsAll(s *Schema) bool {
+	return s == nil || (s.Bool != nil && *s.Bool)
+}
+
+func (vd *validator) checkUnevaluated(sch *Schema, value any, token string) bool {
+	err := vd.validateVal(sch, value, token)
+	if err == nil {
+		return false
+	}
+	// If the fallback passes, its evaluation status cannot change the result.
+	// A failure on an uncertain token still depends on the comparison.
+	if pending := vd.uneval.uncertain[token]; pending != nil {
+		if _, depth := err.(*ValidationError).ErrorKind.(*kind.DepthLimit); !depth {
+			err = pending
+		}
+	}
+	return vd.addErr(err)
+}
+
 func (vd *validator) unevalValidate() {
 	s := vd.sch
 
@@ -661,7 +789,9 @@ func (vd *validator) unevalValidate() {
 	if obj, ok := vd.v.(map[string]any); ok && s.UnevaluatedProperties != nil {
 		for pname := range vd.uneval.props {
 			if pvalue, ok := obj[pname]; ok {
-				vd.addErr(vd.validateVal(s.UnevaluatedProperties, pvalue, pname))
+				if vd.checkUnevaluated(s.UnevaluatedProperties, pvalue, pname) {
+					return
+				}
 			}
 		}
 		if vd.uneval.props != nil {
@@ -672,7 +802,9 @@ func (vd *validator) unevalValidate() {
 	// unevaluatedItems
 	if arr, ok := vd.v.([]any); ok && s.UnevaluatedItems != nil {
 		for i := range vd.uneval.items {
-			vd.addErr(vd.validateVal(s.UnevaluatedItems, arr[i], strconv.Itoa(i)))
+			if vd.checkUnevaluated(s.UnevaluatedItems, arr[i], strconv.Itoa(i)) {
+				return
+			}
 		}
 		if vd.uneval.items != nil {
 			vd.uneval.items = nil
@@ -685,60 +817,55 @@ func (vd *validator) unevalValidate() {
 // Keep unevalFrom at the call site so the compiler can inline child for each value.
 func (vd *validator) child(sch *Schema, v any, vloc []string, scp *scope, unevaluated *uneval) validator {
 	return validator{
-		v:            v,
-		vloc:         vloc,
-		sch:          sch,
-		scp:          scp,
-		uneval:       unevaluated,
-		boolResult:   vd.boolResult,
-		regexpEngine: vd.regexpEngine,
-		meta:         vd.meta,
-		resources:    vd.resources,
-		assertVocabs: vd.assertVocabs,
-		vocabularies: vd.vocabularies,
+		v:          v,
+		vloc:       vloc,
+		prefix:     vd.prefix,
+		sch:        sch,
+		scp:        scp,
+		uneval:     unevaluated,
+		boolResult: vd.boolResult,
+		meta:       vd.meta,
+		opts:       vd.opts,
 	}
 }
 
 func (vd *validator) validateSelf(sch *Schema, refKw string, boolResult bool) error {
-	scp := vd.scp.child(sch, refKw, vd.scp.vid)
+	scp := vd.scp.child(sch, refKw, vd.scp.depth)
 	subvd := vd.child(sch, vd.v, vd.vloc, scp, unevalFrom(vd.v, sch, !vd.uneval.isEmpty()))
 	subvd.boolResult = vd.boolResult || boolResult
 	subvd.handleMeta()
 	uneval, err := subvd.validate()
 	if err == nil {
-		vd.uneval.merge(uneval)
+		vd.uneval.merge(uneval, nil)
+	} else if !vd.uneval.isEmpty() && err.(*ValidationError).numericLimit() {
+		// The entire branch may contribute annotations, even through a reference.
+		vd.uneval.merge(subvd.uneval, err.(*ValidationError))
 	}
 	return err
 }
 
 func (vd *validator) validateVal(sch *Schema, v any, vtok string) error {
-	scp := vd.scp.child(sch, "", vd.scp.vid+1)
+	scp := vd.scp.child(sch, "", vd.scp.depth+1)
 	subvd := vd.child(sch, v, append(vd.vloc, vtok), scp, unevalFrom(v, sch, false))
 	subvd.handleMeta()
 	_, err := subvd.validate()
 	return err
 }
 
-func (vd *validator) metaResource(sch *Schema) *resource {
-	if sch != vd.meta {
-		return nil
+// During compilation a resource can select its own metaschema. Other
+// subschemas keep the current dialect.
+func (vd *validator) schemaFor(sch *Schema) (*Schema, *Schema) {
+	if sch == vd.meta {
+		if res := vd.opts.resources[jsonPointer(jsonPtr(vd.instanceLocation()))]; res != nil {
+			meta := res.dialect.getSchema(vd.opts.assertVocabs, vd.opts.vocabularies)
+			return meta, meta
+		}
 	}
-	ptr := ""
-	for _, tok := range vd.instanceLocation() {
-		ptr += "/"
-		ptr += escape(tok)
-	}
-	return vd.resources[jsonPointer(ptr)]
+	return sch, vd.meta
 }
 
 func (vd *validator) handleMeta() {
-	res := vd.metaResource(vd.sch)
-	if res == nil {
-		return
-	}
-	sch := res.dialect.getSchema(vd.assertVocabs, vd.vocabularies)
-	vd.meta = sch
-	vd.sch = sch
+	vd.sch, vd.meta = vd.schemaFor(vd.sch)
 }
 
 // reference validation --
@@ -746,8 +873,25 @@ func (vd *validator) handleMeta() {
 func (vd *validator) validateRef(sch *Schema, kw string) error {
 	err := vd.validateSelf(sch, kw, false)
 	if err != nil {
-		refErr := vd.error(&kind.Reference{Keyword: kw, URL: sch.Location})
 		verr := err.(*ValidationError)
+		// The limit already identifies the failing schema and full instance path.
+		// Wrapping it at each recursive reference would copy every path prefix.
+		if _, depth := verr.ErrorKind.(*kind.DepthLimit); depth {
+			return verr
+		}
+		// Keep distinct reference locations for numeric errors, but avoid
+		// copying the path again when a recursive reference repeats.
+		if _, wrapped := verr.ErrorKind.(*kind.Reference); wrapped && verr.numericLimit() {
+			for cause := verr; len(cause.Causes) == 1; cause = cause.Causes[0] {
+				if ref, ok := cause.ErrorKind.(*kind.Reference); ok && cause.SchemaURL == vd.sch.Location && ref.Keyword == kw && ref.URL == sch.Location {
+					return cause
+				}
+			}
+		}
+		if vd.boolResult && !verr.numericLimit() {
+			return verr
+		}
+		refErr := vd.detailedError(&kind.Reference{Keyword: kw, URL: sch.Location})
 		if _, ok := verr.ErrorKind.(*kind.Group); ok {
 			refErr.Causes = verr.Causes
 		} else {
@@ -784,7 +928,9 @@ func (vd *validator) validateRefs() {
 		if sch.RecursiveAnchor {
 			sch = vd.resolveRecursiveAnchor(sch)
 		}
-		vd.addErr(vd.validateRef(sch, "$recursiveRef"))
+		if vd.addErr(vd.validateRef(sch, "$recursiveRef")) {
+			return
+		}
 	}
 
 	// $dynamicRef --
@@ -804,13 +950,76 @@ func (vd *validator) validateRefs() {
 // error helpers --
 
 func (vd *validator) instanceLocation() []string {
-	return slices.Clone(vd.vloc)
+	if vd.prefix == nil {
+		return slices.Clone(vd.vloc)
+	}
+	path := make([]string, vd.scp.depth)
+	end := len(path)
+	for part := vd; part != nil; part = part.prefix {
+		end -= len(part.vloc)
+		copy(path[end:], part.vloc)
+	}
+	return path
+}
+
+// Some applicators can decide their result even if a numeric comparison
+// failed. Keep those failures separate from definite mismatches.
+type pendingNumbers struct {
+	err   *ValidationError
+	count int
+}
+
+func (p *pendingNumbers) record(err error) bool {
+	verr := err.(*ValidationError)
+	if !verr.numericLimit() {
+		return false
+	}
+	p.err = verr
+	p.count++
+	return true
+}
+
+// References and decoded content keep their diagnostic locations while
+// forwarding an unresolved comparison to the enclosing applicator.
+func (e *ValidationError) numericLimit() bool {
+	for {
+		switch e.ErrorKind.(type) {
+		case *kind.LargeNumber:
+			return true
+		case *kind.Reference, *kind.ContentSchema, *kind.PropertyNames:
+			if len(e.Causes) == 1 {
+				e = e.Causes[0]
+				continue
+			}
+		}
+		return false
+	}
+}
+
+func (vd *validator) depthExceeded() bool {
+	if vd.limit == nil {
+		return false
+	}
+	_, depth := vd.limit.ErrorKind.(*kind.DepthLimit)
+	return depth
+}
+
+func isValidationLimit(k ErrorKind) bool {
+	switch k.(type) {
+	case *kind.DepthLimit, *kind.LargeNumber:
+		return true
+	}
+	return false
 }
 
 func (vd *validator) error(kind ErrorKind) *ValidationError {
-	if vd.boolResult {
+	if vd.boolResult && !isValidationLimit(kind) {
 		return &ValidationError{}
 	}
+	return vd.detailedError(kind)
+}
+
+func (vd *validator) detailedError(kind ErrorKind) *ValidationError {
 	return &ValidationError{
 		SchemaURL:        vd.sch.Location,
 		InstanceLocation: vd.instanceLocation(),
@@ -819,14 +1028,50 @@ func (vd *validator) error(kind ErrorKind) *ValidationError {
 	}
 }
 
-func (vd *validator) addErr(err error) {
-	if err != nil {
-		vd.errors = append(vd.errors, err.(*ValidationError))
+// A validation limit prevents a decision. Applicators must not invert it
+// or copy the path into a wrapper at every level.
+func (vd *validator) stopOnLimit(err error) bool {
+	verr, _ := err.(*ValidationError)
+	if verr == nil {
+		return false
 	}
+	if _, depth := verr.ErrorKind.(*kind.DepthLimit); !depth && !verr.numericLimit() {
+		return false
+	}
+	vd.limit = verr
+	return true
+}
+
+// addErr records a validation failure and reports whether traversal must stop.
+func (vd *validator) addErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if vd.stopOnLimit(err) {
+		return vd.depthExceeded()
+	}
+	vd.errors = append(vd.errors, err.(*ValidationError))
+	return false
+}
+
+// Property names and decoded content start separate validations. Check the
+// cause before replacing their top-level schema wrapper with the keyword.
+func (vd *validator) addNestedError(err error, location string, k ErrorKind) bool {
+	verr := err.(*ValidationError)
+	if len(verr.Causes) == 1 {
+		if _, depth := verr.Causes[0].ErrorKind.(*kind.DepthLimit); depth {
+			vd.limit = verr.Causes[0]
+			return true
+		}
+	}
+	verr.InstanceLocation = vd.instanceLocation()
+	verr.SchemaURL = location
+	verr.ErrorKind = k
+	return vd.addErr(verr)
 }
 
 func (vd *validator) addError(kind ErrorKind) {
-	vd.errors = append(vd.errors, vd.error(kind))
+	vd.addErr(vd.error(kind))
 }
 
 func (vd *validator) addErrors(errors []*ValidationError, kind ErrorKind) {
@@ -857,10 +1102,8 @@ type scope struct {
 	// not empty, only when there is a jump i.e, $ref, $XXXRef
 	refKeyword string
 
-	// unique id of value being validated
-	// if two scopes validate same value, they will have
-	// same vid
-	vid int
+	// Number of instance tokens. Same-value checks keep the parent depth.
+	depth int
 
 	parent *scope
 	next   *scope
@@ -868,19 +1111,19 @@ type scope struct {
 
 // Validation visits siblings in order. Reuse the child at each depth once
 // its previous validation has returned. Extensions start private branches.
-func (sc *scope) child(sch *Schema, refKeyword string, vid int) *scope {
+func (sc *scope) child(sch *Schema, refKeyword string, depth int) *scope {
 	if sc.next == nil {
 		sc.next = &scope{parent: sc}
 	}
 	child := sc.next
 	child.sch = sch
 	child.refKeyword = refKeyword
-	child.vid = vid
+	child.depth = depth
 	return child
 }
 
 func (sc *scope) checkCycle() *scope {
-	for p := sc.parent; p != nil && p.vid == sc.vid; p = p.parent {
+	for p := sc.parent; p != nil && p.depth == sc.depth; p = p.parent {
 		if p.sch == sc.sch {
 			return p
 		}
@@ -906,8 +1149,9 @@ func (sc *scope) kwLoc() string {
 // --
 
 type uneval struct {
-	props map[string]struct{}
-	items map[int]struct{}
+	props     map[string]struct{}
+	items     map[int]struct{}
+	uncertain map[string]*ValidationError
 }
 
 // emptyUneval is shared by every validator that tracks nothing. It is never written to.
@@ -935,15 +1179,40 @@ func unevalFrom(v any, sch *Schema, callerNeeds bool) *uneval {
 	return emptyUneval
 }
 
-func (ue *uneval) merge(other *uneval) {
+func (ue *uneval) markUncertain(token string, err *ValidationError) {
+	if ue.uncertain == nil {
+		ue.uncertain = make(map[string]*ValidationError)
+	}
+	ue.uncertain[token] = err
+}
+
+// A successful branch settles its evaluated tokens. When a numeric limit
+// prevents a decision, keep those tokens for the unevaluated keywords.
+func (ue *uneval) merge(other *uneval, pending *ValidationError) {
 	for k := range ue.props {
 		if _, ok := other.props[k]; !ok {
-			delete(ue.props, k)
+			if pending == nil {
+				delete(ue.props, k)
+			} else {
+				ue.markUncertain(k, pending)
+			}
 		}
 	}
 	for i := range ue.items {
 		if _, ok := other.items[i]; !ok {
-			delete(ue.items, i)
+			if pending == nil {
+				delete(ue.items, i)
+			} else {
+				ue.markUncertain(strconv.Itoa(i), pending)
+			}
+		}
+	}
+	if other.uncertain != nil && !ue.isEmpty() {
+		for token, err := range other.uncertain {
+			if pending != nil {
+				err = pending
+			}
+			ue.markUncertain(token, err)
 		}
 	}
 }

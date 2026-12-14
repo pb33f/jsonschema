@@ -1,0 +1,143 @@
+{
+	"tests": [
+		{
+			"description": "minimum",
+			"schema": {
+				"minimum": 0
+			},
+			"tests": [
+				{
+					"description": "large exponent",
+					"data": 1e9999999,
+					"valid": false
+				}
+			]
+		},
+		{
+			"description": "maximum",
+			"schema": {
+				"maximum": 0
+			},
+			"tests": [
+				{
+					"description": "large exponent",
+					"data": 1e9999999,
+					"valid": false
+				}
+			]
+		},
+		{
+			"description": "exclusiveMinimum",
+			"compatibility": "6",
+			"schema": {
+				"exclusiveMinimum": 0
+			},
+			"tests": [
+				{
+					"description": "large exponent",
+					"data": 1e9999999,
+					"valid": false
+				}
+			]
+		},
+		{
+			"description": "exclusiveMaximum",
+			"compatibility": "6",
+			"schema": {
+				"exclusiveMaximum": 10
+			},
+			"tests": [
+				{
+					"description": "large exponent",
+					"data": 1e9999999,
+					"valid": false
+				}
+			]
+		},
+		{
+			"description": "multipleOf",
+			"schema": {
+				"multipleOf": 10
+			},
+			"tests": [
+				{
+					"description": "large exponent",
+					"data": 1e9999999,
+					"valid": false
+				}
+			]
+		},
+		{
+			"description": "an unrepresentable enum member before a match",
+			"compatibility": "2019",
+			"schema": { "enum": [1e9999999, 1] },
+			"tests": [
+				{"description": "later match", "data": 1, "valid": true},
+				{"description": "no match", "data": 2, "valid": false, "errors": ["number too large to parse"]}
+			]
+		},
+		{
+			"description": "an unrepresentable enum member after a match",
+			"compatibility": "2019",
+			"schema": { "enum": [1, 1e9999999] },
+			"tests": [
+				{"description": "earlier match", "data": 1, "valid": true},
+				{"description": "no match", "data": 2, "valid": false, "errors": ["number too large to parse"]}
+			]
+		},
+		{
+			"description": "a failed numeric comparison cannot be inverted",
+			"schema": { "not": { "minimum": 1 } },
+			"tests": [
+				{"description": "unrepresentable positive value", "data": 1e9999999, "valid": false, "errors": ["number too large to parse"]},
+				{"description": "ordinary value below the minimum", "data": 0, "valid": true}
+			]
+		},
+		{
+			"description": "a failed numeric comparison in an if reference",
+			"compatibility": "7",
+			"schema": { "definitions": { "bound": { "minimum": 1 } }, "if": { "$ref": "#/definitions/bound" }, "then": false, "else": true },
+			"tests": [
+				{"description": "unrepresentable positive value", "data": 1e9999999, "valid": false, "errors": ["number too large to parse"]}
+			]
+		},
+		{
+			"description": "uniqueItems",
+			"schema": {
+				"uniqueItems": true
+			},
+			"tests": [
+				{
+					"description": "same large exponent twice",
+					"data": [1e9999999, 1e9999999],
+					"valid": false
+				},
+				{
+					"description": "large exponent among other numbers",
+					"data": [0, 1e9999999],
+					"valid": false
+				},
+				{
+					"description": "large exponent in otherwise distinct objects",
+					"data": [{"id":"A","huge":1e9999999}, {"id":"B","huge":1e9999999}],
+					"valid": false
+				},
+				{
+					"description": "large exponent in otherwise distinct objects among more than 20 items",
+					"data": [{"id":"A","huge":1e9999999}, {"id":"B","huge":1e9999999}, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19],
+					"valid": false
+				},
+				{
+					"description": "large exponent among more than 20 items",
+					"data": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 1e9999999],
+					"valid": false
+				},
+				{
+					"description": "large exponent in a nested item among more than 20 items",
+					"data": [[0], [1], [2], [3], [4], [5], [6], [7], [8], [9], [10], [11], [12], [13], [14], [15], [16], [17], [18], [19], [20], [1e9999999]],
+					"valid": false
+				}
+			]
+		}
+	]
+}

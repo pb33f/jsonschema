@@ -45,51 +45,57 @@ type Vocabulary struct {
 
 // --
 
-// SchemaExt is compled form of vocabulary.
+// SchemaExt is the compiled form of a vocabulary.
 type SchemaExt interface {
-	// Validate validates v against and errors if any are reported
-	// to ctx.
+	// Validate checks v and reports errors to ctx.
 	Validate(ctx *ValidatorContext, v any)
 }
 
-// ValidatorContext provides helpers for [SchemaExt]. Use the supplied pointer
-// without copying it. Concurrent checks must finish before the extension returns.
+// ValidatorContext provides helpers for [SchemaExt]. Copies share errors and
+// evaluation annotations. All checks must finish before the extension returns.
 type ValidatorContext struct {
+	*extensionState
+}
+
+type extensionState struct {
 	vd validator
-	mu sync.Mutex // protects errors and evaluation annotations shared by extension checks
+	mu sync.Mutex
 }
 
-// ValueLocation returns location of value as read-only JSON path tokens.
+// ValueLocation returns the JSON path tokens for the current value.
 func (ctx *ValidatorContext) ValueLocation() []string {
-	return ctx.vd.vloc
+	return ctx.vd.instanceLocation()
 }
 
-// Validate validates v with sch. vpath gives path of v from current context value.
+// Validate checks a descendant v at the relative path vpath against sch.
+// An empty path checks the current value and merges its evaluation annotations.
 func (ctx *ValidatorContext) Validate(sch *Schema, v any, vpath []string) error {
 	vd := &ctx.vd
-	vid := vd.scp.vid
 	sameValue := len(vpath) == 0
 	if sameValue {
 		v = vd.v
-	} else {
-		vid++
 	}
-	// A sibling may append its own path or report errors while this branch runs.
-	loc := append(slices.Clip(vd.vloc), vpath...)
-	// Concurrent checks share their ancestors but must own their child scopes.
-	scp := &scope{sch: sch, vid: vid, parent: vd.scp}
+	// Concurrent checks share their ancestors but own their child scopes.
+	scp := &scope{sch: sch, depth: vd.scp.depth + len(vpath), parent: vd.scp}
 	track := false
 	if sameValue && vd.uneval != emptyUneval {
 		ctx.mu.Lock()
 		track = !vd.uneval.isEmpty()
 		ctx.mu.Unlock()
 	}
+	// Only the relative path belongs to this branch. Keep ancestor tokens
+	// read-only and assemble the full location only when a caller needs it.
+	loc, prefix := slices.Clip(vd.vloc), vd.prefix
+	if !sameValue {
+		loc, prefix = slices.Clone(vpath), vd
+	}
 	child := vd.child(sch, v, loc, scp, unevalFrom(v, sch, track))
+	child.prefix = prefix
 	child.handleMeta()
 	uneval, err := child.validate()
 	if err == nil && track {
 		ctx.mu.Lock()
-		vd.uneval.merge(uneval)
+		vd.uneval.merge(uneval, nil)
 		ctx.mu.Unlock()
 	}
 	return err
@@ -120,6 +126,11 @@ func (ctx *ValidatorContext) AddError(k ErrorKind) {
 func (ctx *ValidatorContext) AddErrors(errors []*ValidationError, k ErrorKind) {
 	ctx.mu.Lock()
 	defer ctx.mu.Unlock()
+	for _, err := range errors {
+		if ctx.vd.stopOnLimit(err) {
+			return
+		}
+	}
 	ctx.vd.addErrors(errors, k)
 }
 
