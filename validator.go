@@ -123,20 +123,23 @@ func (vd *validator) validate() (*uneval, error) {
 
 	// enum --
 	if s.Enum != nil {
-		matched := s.Enum.types.contains(typeOf(v))
-		if matched {
-			matched = false
+		var pending ErrorKind
+		matched := false
+		if s.Enum.types.contains(t) {
 			for _, item := range s.Enum.Values {
-				ok, k := equals(v, item)
-				if k != nil {
-					return nil, vd.error(k)
-				} else if ok {
+				if equal, err := equals(v, item); equal {
 					matched = true
 					break
+				} else if err != nil {
+					// A later enum member can still establish a match.
+					pending = err
 				}
 			}
 		}
 		if !matched {
+			if pending != nil {
+				return nil, vd.error(pending)
+			}
 			return nil, vd.error(&kind.Enum{Got: v, Want: s.Enum.Values})
 		}
 	}

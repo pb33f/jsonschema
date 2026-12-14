@@ -68,6 +68,24 @@
 			]
 		},
 		{
+			"description": "an unrepresentable enum member before a match",
+			"compatibility": "2019",
+			"schema": { "enum": [1e9999999, 1] },
+			"tests": [
+				{"description": "later match", "data": 1, "valid": true},
+				{"description": "no match", "data": 2, "valid": false, "errors": ["number too large to parse"]}
+			]
+		},
+		{
+			"description": "an unrepresentable enum member after a match",
+			"compatibility": "2019",
+			"schema": { "enum": [1, 1e9999999] },
+			"tests": [
+				{"description": "earlier match", "data": 1, "valid": true},
+				{"description": "no match", "data": 2, "valid": false, "errors": ["number too large to parse"]}
+			]
+		},
+		{
 			"description": "uniqueItems",
 			"schema": {
 				"uniqueItems": true
