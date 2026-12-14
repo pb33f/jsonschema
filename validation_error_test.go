@@ -227,3 +227,28 @@ func BenchmarkValidationErrorInstanceLocations(b *testing.B) {
 		})
 	}
 }
+
+func TestOutputExtensionResourceLocations(t *testing.T) {
+	root := compileForTest(t, `{"type":"object"}`)
+	child := compileForTest(t, `{"type":"integer"}`)
+	root.Location = "https://example.org/a/longer/schema.json#"
+	root.Extensions = []jsonschema.SchemaExt{extFunc(func(ctx *jsonschema.ValidatorContext, v any) {
+		ctx.AddErr(ctx.Validate(child, v.(map[string]any)["count"], []string{"count"}))
+	})}
+	for _, location := range []string{"urn:count#", "https://example.org/a/different/longer/schema.json#"} {
+		child.Location = location
+		err, ok := root.Validate(map[string]any{"count": "invalid"}).(*jsonschema.ValidationError)
+		if !ok {
+			t.Fatal("expected a type error")
+		}
+		for _, out := range []*jsonschema.OutputUnit{err.BasicOutput(), err.DetailedOutput()} {
+			if len(out.Errors) != 1 {
+				t.Fatalf("missing extension error: %+v", out)
+			}
+			got := out.Errors[0]
+			if got.InstanceLocation != "/count" || got.KeywordLocation != "/type" || got.AbsoluteKeywordLocation != location+"/type" {
+				t.Fatalf("incorrect location for %s: %+v", location, got)
+			}
+		}
+	}
+}
