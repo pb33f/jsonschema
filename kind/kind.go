@@ -24,6 +24,32 @@ func (k *InvalidJsonValue) LocalizedString(p *message.Printer) string {
 
 // --
 
+type DepthLimit struct{}
+
+func (*DepthLimit) KeywordPath() []string {
+	return nil
+}
+
+func (k *DepthLimit) LocalizedString(p *message.Printer) string {
+	return p.Sprintf("depth limit exceeded")
+}
+
+// --
+
+type LargeNumber struct {
+	Value any
+}
+
+func (*LargeNumber) KeywordPath() []string {
+	return nil
+}
+
+func (k *LargeNumber) LocalizedString(p *message.Printer) string {
+	return p.Sprintf("number too large to parse %v", k.Value)
+}
+
+// --
+
 type Schema struct {
 	Location string
 }
