@@ -1,0 +1,20 @@
+{
+	"tests": [
+		{
+			"description": "hostname label prefixes",
+			"tags": [
+				"format-assertion"
+			],
+			"schema": {
+				"format": "hostname"
+			},
+			"tests": [
+				{
+					"description": "case-insensitive A-label prefix",
+					"data": "XN--9N2BP8Q.XN--9T4B11YI5A",
+					"valid": true
+				}
+			]
+		}
+	]
+}

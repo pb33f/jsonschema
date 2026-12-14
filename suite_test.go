@@ -21,7 +21,6 @@ func TestValidator(t *testing.T) {
 			"format-idn-hostname.json": nil,
 			"format-hostname.json": {
 				"validation of A-label (punycode) host names": nil, // punycode validation not implemented
-				"validation of host names without IDNA rules": nil, // draft 4, 6 also use IDNA rules
 			},
 		},
 		"./testdata/JSON-Schema-Test-Suite/validation/tests/optional": {

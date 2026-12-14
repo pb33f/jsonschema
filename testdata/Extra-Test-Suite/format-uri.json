@@ -29,6 +29,10 @@
       "schema": { "format": "uri-template" },
       "tests": [
         { "description": "underscores in variable names", "data": "/users/{user_id}{?_cursor}", "valid": true },
+        { "description": "incomplete escape before expression", "data": "a%4{var}", "valid": false },
+        { "description": "complete escape before expression", "data": "a%41{var}", "valid": true },
+        { "description": "malformed escape in query", "data": "/?a=%zz{var}", "valid": false },
+        { "description": "truncated escape at end", "data": "{var}%", "valid": false },
         { "description": "unclosed first expression", "data": "{id", "valid": false },
         { "description": "nested first expression", "data": "{{id}", "valid": false },
         { "description": "unsigned prefix only", "data": "{id:+2}", "valid": false },

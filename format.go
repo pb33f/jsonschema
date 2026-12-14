@@ -26,7 +26,7 @@ var formats = map[string]*Format{
 	"period":                {"period", validatePeriod},
 	"ipv4":                  {"ipv4", validateIPV4},
 	"ipv6":                  {"ipv6", validateIPV6},
-	"hostname":              {"hostname", validateHostname},
+	"hostname":              {"hostname", func(v any) error { return validateHostname(v, true) }},
 	"email":                 {"email", validateEmail},
 	"date":                  {"date", validateDate},
 	"time":                  {"time", validateTime},
@@ -263,8 +263,10 @@ func validateIPV6(v any) error {
 	return nil
 }
 
-// see https://en.wikipedia.org/wiki/Hostname#Restrictions_on_valid_host_names
-func validateHostname(v any) error {
+// Drafts 4 and 6 allow double hyphens in any interior position.
+var legacyHostname = &Format{"hostname", func(v any) error { return validateHostname(v, false) }}
+
+func validateHostname(v any, checkReserved bool) error {
 	s, ok := v.(string)
 	if !ok {
 		return nil
@@ -303,7 +305,7 @@ func validateHostname(v any) error {
 			}
 		}
 
-		if len(label) >= 4 && !strings.HasPrefix(label, "xn") && label[2] == '-' && label[3] == '-' {
+		if checkReserved && len(label) >= 4 && label[2:4] == "--" && !strings.EqualFold(label[:2], "xn") {
 			return LocalizableError("two hyphens in 3rd and 4th positions")
 		}
 	}
@@ -343,10 +345,10 @@ func validateEmail(v any) error {
 
 		backslash := false
 		for _, ch := range local {
+			if (ch < ' ' && ch != '\t') || ch >= unicode.MaxASCII {
+				return LocalizableError("invalid character %q in quoted local part", ch)
+			}
 			if backslash {
-				if ch >= unicode.MaxASCII {
-					return LocalizableError("a non-ASCII character in a quoted pair")
-				}
 				backslash = false
 			} else if ch == '\\' {
 				backslash = true
@@ -402,7 +404,7 @@ func validateEmail(v any) error {
 	}
 
 	// domain must match the requirements for a hostname
-	if err := validateHostname(domain); err != nil {
+	if err := validateHostname(domain, false); err != nil {
 		return LocalizableError("invalid domain: %v", err)
 	}
 
@@ -653,6 +655,16 @@ func validateURITemplate(v any) error {
 		return nil
 	}
 
+	// Validate escapes before replacing expressions so a placeholder cannot
+	// complete a truncated escape such as %4{var}.
+	validEscape := func(s string) bool {
+		if len(s) < 3 {
+			return false
+		}
+		_, err := strconv.ParseUint(s[1:3], 16, 8)
+		return err == nil
+	}
+
 	// RFC 6570 section 2.3 permits a single dot between variable name characters.
 	validVar := func(v string) bool {
 		if v == "" || v[0] == '.' {
@@ -667,10 +679,7 @@ func validateURITemplate(v any) error {
 					return false
 				}
 			case ch == '%':
-				if i+2 >= len(v) {
-					return false
-				}
-				if _, err := strconv.ParseUint(v[i+1:i+3], 16, 8); err != nil {
+				if !validEscape(v[i:]) {
 					return false
 				}
 				i += 2
@@ -734,6 +743,9 @@ func validateURITemplate(v any) error {
 			if open == -1 {
 				if ch == ' ' || ch == '\x7f' {
 					return LocalizableError("invalid char %q in a literal", ch)
+				}
+				if ch == '%' && !validEscape(s[i:]) {
+					return LocalizableError("invalid percent escape in a literal")
 				}
 				url.WriteRune(ch)
 			}

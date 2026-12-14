@@ -41,6 +41,26 @@
 					"description": "unquoted tab",
 					"data": "a\tb@example.org",
 					"valid": false
+				},
+				{
+					"description": "escaped line feed in a quoted pair",
+					"data": "\"a\\\nb\"@example.org",
+					"valid": false
+				},
+				{
+					"description": "escaped NUL in a quoted pair",
+					"data": "\"a\\\u0000b\"@example.org",
+					"valid": false
+				},
+				{
+					"description": "unescaped carriage return in a quoted string",
+					"data": "\"a\rb\"@example.org",
+					"valid": false
+				},
+				{
+					"description": "two consecutive hyphens in a domain label",
+					"data": "test@ab--cd.example",
+					"valid": true
 				}
 			]
 		}

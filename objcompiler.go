@@ -190,11 +190,12 @@ func (c *objCompiler) compileDraft4(s *Schema) error {
 					Name:     "regex",
 					Validate: c.c.roots.regexpEngine.validate,
 				}
+			} else if custom := c.c.formats[*f]; custom != nil {
+				s.Format = custom
+			} else if *f == "hostname" && s.DraftVersion < 7 {
+				s.Format = legacyHostname
 			} else {
-				s.Format = c.c.formats[*f]
-				if s.Format == nil {
-					s.Format = formats[*f]
-				}
+				s.Format = formats[*f]
 			}
 		}
 	}
