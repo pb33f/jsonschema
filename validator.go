@@ -13,24 +13,31 @@ import (
 	"golang.org/x/text/message"
 )
 
+// Validate checks v against the schema and returns a *ValidationError on failure.
 func (sch *Schema) Validate(v any) error {
-	return sch.validate(v, nil, nil, nil, false, nil)
+	return sch.validate(v, nil, nil)
 }
 
-func (sch *Schema) validate(v any, regexpEngine RegexpEngine, meta *Schema, resources map[jsonPointer]*resource, assertVocabs bool, vocabularies map[string]*Vocabulary) error {
+// metaOptions is shared by all validators for one schema compilation.
+// Ordinary instance validation does not need compiler state.
+type metaOptions struct {
+	regexpEngine RegexpEngine
+	resources    map[jsonPointer]*resource
+	assertVocabs bool
+	vocabularies map[string]*Vocabulary
+}
+
+func (sch *Schema) validate(v any, meta *Schema, opts *metaOptions) error {
 	vd := validator{
-		v:            v,
-		vloc:         make([]string, 0, 8),
-		sch:          sch,
-		scp:          &scope{sch: sch},
-		uneval:       unevalFrom(v, sch, false),
-		errors:       nil,
-		boolResult:   false,
-		regexpEngine: regexpEngine,
-		meta:         meta,
-		resources:    resources,
-		assertVocabs: assertVocabs,
-		vocabularies: vocabularies,
+		v:          v,
+		vloc:       make([]string, 0, 8),
+		sch:        sch,
+		scp:        &scope{sch: sch},
+		uneval:     unevalFrom(v, sch, false),
+		errors:     nil,
+		boolResult: false,
+		meta:       meta,
+		opts:       opts,
 	}
 	if _, err := vd.validate(); err != nil {
 		verr := err.(*ValidationError)
@@ -52,24 +59,20 @@ func (sch *Schema) validate(v any, regexpEngine RegexpEngine, meta *Schema, reso
 }
 
 type validator struct {
-	v            any
-	vloc         []string
-	sch          *Schema
-	scp          *scope
-	uneval       *uneval
-	errors       []*ValidationError
-	boolResult   bool // is interested to know valid or not (but not actuall error)
-	regexpEngine RegexpEngine
-
-	// meta validation
-	meta         *Schema                   // set only when validating with metaschema
-	resources    map[jsonPointer]*resource // resources which should be validated with their dialect
-	assertVocabs bool
-	vocabularies map[string]*Vocabulary
+	v          any
+	vloc       []string   // tokens since the last extension boundary
+	prefix     *validator // immutable parent path across extension calls
+	sch        *Schema
+	scp        *scope
+	uneval     *uneval
+	errors     []*ValidationError
+	boolResult bool    // only validity is needed
+	meta       *Schema // active metaschema, which can change across resources
+	opts       *metaOptions
 }
 
 func (vd *validator) validate() (*uneval, error) {
-	if len(vd.vloc) > 10000 {
+	if vd.scp.depth > 10000 {
 		return nil, vd.error(&kind.DepthLimit{})
 	}
 	s := vd.sch
@@ -139,8 +142,8 @@ func (vd *validator) validate() (*uneval, error) {
 	// format --
 	if s.Format != nil {
 		var err error
-		if s.Format.Name == "regex" && vd.regexpEngine != nil {
-			err = vd.regexpEngine.validate(v)
+		if s.Format.Name == "regex" && vd.opts != nil && vd.opts.regexpEngine != nil {
+			err = vd.opts.regexpEngine.validate(v)
 		} else {
 			err = s.Format.Validate(v)
 		}
@@ -202,11 +205,17 @@ func (vd *validator) validate() (*uneval, error) {
 // extValidate runs schema extensions against a heap copy of the validator, so
 // that the validator itself never escapes and can live on the stack.
 func (vd *validator) extValidate(v any) {
-	ctx := &ValidatorContext{vd: *vd}
-	for _, ext := range vd.sch.Extensions {
-		ext.Validate(ctx, v)
+	// Allocate the handle and its shared state together, once per callback group.
+	var extCtx struct {
+		ctx   ValidatorContext
+		state extensionState
 	}
-	vd.errors = ctx.vd.errors
+	extCtx.state.vd = *vd
+	extCtx.ctx.extensionState = &extCtx.state
+	for _, ext := range vd.sch.Extensions {
+		ext.Validate(&extCtx.ctx, v)
+	}
+	vd.errors = extCtx.state.vd.errors
 }
 
 func (vd *validator) objValidate(obj map[string]any) {
@@ -306,13 +315,13 @@ func (vd *validator) objValidate(obj map[string]any) {
 	// propertyNames --
 	if s.PropertyNames != nil {
 		for pname := range obj {
-			sch, meta, resources := s.PropertyNames, vd.meta, vd.resources
+			sch, meta := s.PropertyNames, vd.meta
 			res := vd.metaResource(sch)
 			if res != nil {
-				meta = res.dialect.getSchema(vd.assertVocabs, vd.vocabularies)
+				meta = res.dialect.getSchema(vd.opts.assertVocabs, vd.opts.vocabularies)
 				sch = meta
 			}
-			if err := sch.validate(pname, vd.regexpEngine, meta, resources, vd.assertVocabs, vd.vocabularies); err != nil {
+			if err := sch.validate(pname, meta, vd.opts); err != nil {
 				verr := err.(*ValidationError)
 				verr.InstanceLocation = vd.instanceLocation()
 				verr.SchemaURL = s.PropertyNames.Location
@@ -521,13 +530,13 @@ func (vd *validator) strValidate(str string) {
 	}
 
 	if deserialized != nil && s.ContentSchema != nil {
-		sch, meta, resources := s.ContentSchema, vd.meta, vd.resources
+		sch, meta := s.ContentSchema, vd.meta
 		res := vd.metaResource(sch)
 		if res != nil {
-			meta = res.dialect.getSchema(vd.assertVocabs, vd.vocabularies)
+			meta = res.dialect.getSchema(vd.opts.assertVocabs, vd.opts.vocabularies)
 			sch = meta
 		}
-		if err = sch.validate(*deserialized, vd.regexpEngine, meta, resources, vd.assertVocabs, vd.vocabularies); err != nil {
+		if err = sch.validate(*deserialized, meta, vd.opts); err != nil {
 			verr := err.(*ValidationError)
 			verr.InstanceLocation = vd.instanceLocation()
 			verr.SchemaURL = s.Location
@@ -691,22 +700,20 @@ func (vd *validator) unevalValidate() {
 // Keep unevalFrom at the call site so the compiler can inline child for each value.
 func (vd *validator) child(sch *Schema, v any, vloc []string, scp *scope, unevaluated *uneval) validator {
 	return validator{
-		v:            v,
-		vloc:         vloc,
-		sch:          sch,
-		scp:          scp,
-		uneval:       unevaluated,
-		boolResult:   vd.boolResult,
-		regexpEngine: vd.regexpEngine,
-		meta:         vd.meta,
-		resources:    vd.resources,
-		assertVocabs: vd.assertVocabs,
-		vocabularies: vd.vocabularies,
+		v:          v,
+		vloc:       vloc,
+		prefix:     vd.prefix,
+		sch:        sch,
+		scp:        scp,
+		uneval:     unevaluated,
+		boolResult: vd.boolResult,
+		meta:       vd.meta,
+		opts:       vd.opts,
 	}
 }
 
 func (vd *validator) validateSelf(sch *Schema, refKw string, boolResult bool) error {
-	scp := vd.scp.child(sch, refKw, vd.scp.vid)
+	scp := vd.scp.child(sch, refKw, vd.scp.depth)
 	subvd := vd.child(sch, vd.v, vd.vloc, scp, unevalFrom(vd.v, sch, !vd.uneval.isEmpty()))
 	subvd.boolResult = vd.boolResult || boolResult
 	subvd.handleMeta()
@@ -718,7 +725,7 @@ func (vd *validator) validateSelf(sch *Schema, refKw string, boolResult bool) er
 }
 
 func (vd *validator) validateVal(sch *Schema, v any, vtok string) error {
-	scp := vd.scp.child(sch, "", vd.scp.vid+1)
+	scp := vd.scp.child(sch, "", vd.scp.depth+1)
 	subvd := vd.child(sch, v, append(vd.vloc, vtok), scp, unevalFrom(v, sch, false))
 	subvd.handleMeta()
 	_, err := subvd.validate()
@@ -729,12 +736,7 @@ func (vd *validator) metaResource(sch *Schema) *resource {
 	if sch != vd.meta {
 		return nil
 	}
-	ptr := ""
-	for _, tok := range vd.instanceLocation() {
-		ptr += "/"
-		ptr += escape(tok)
-	}
-	return vd.resources[jsonPointer(ptr)]
+	return vd.opts.resources[jsonPointer(jsonPtr(vd.instanceLocation()))]
 }
 
 func (vd *validator) handleMeta() {
@@ -742,7 +744,7 @@ func (vd *validator) handleMeta() {
 	if res == nil {
 		return
 	}
-	sch := res.dialect.getSchema(vd.assertVocabs, vd.vocabularies)
+	sch := res.dialect.getSchema(vd.opts.assertVocabs, vd.opts.vocabularies)
 	vd.meta = sch
 	vd.sch = sch
 }
@@ -810,7 +812,16 @@ func (vd *validator) validateRefs() {
 // error helpers --
 
 func (vd *validator) instanceLocation() []string {
-	return slices.Clone(vd.vloc)
+	if vd.prefix == nil {
+		return slices.Clone(vd.vloc)
+	}
+	path := make([]string, vd.scp.depth)
+	end := len(path)
+	for part := vd; part != nil; part = part.prefix {
+		end -= len(part.vloc)
+		copy(path[end:], part.vloc)
+	}
+	return path
 }
 
 func (vd *validator) error(kind ErrorKind) *ValidationError {
@@ -863,10 +874,8 @@ type scope struct {
 	// not empty, only when there is a jump i.e, $ref, $XXXRef
 	refKeyword string
 
-	// unique id of value being validated
-	// if two scopes validate same value, they will have
-	// same vid
-	vid int
+	// Number of instance tokens. Same-value checks keep the parent depth.
+	depth int
 
 	parent *scope
 	next   *scope
@@ -874,19 +883,19 @@ type scope struct {
 
 // Validation visits siblings in order. Reuse the child at each depth once
 // its previous validation has returned. Extensions start private branches.
-func (sc *scope) child(sch *Schema, refKeyword string, vid int) *scope {
+func (sc *scope) child(sch *Schema, refKeyword string, depth int) *scope {
 	if sc.next == nil {
 		sc.next = &scope{parent: sc}
 	}
 	child := sc.next
 	child.sch = sch
 	child.refKeyword = refKeyword
-	child.vid = vid
+	child.depth = depth
 	return child
 }
 
 func (sc *scope) checkCycle() *scope {
-	for p := sc.parent; p != nil && p.vid == sc.vid; p = p.parent {
+	for p := sc.parent; p != nil && p.depth == sc.depth; p = p.parent {
 		if p.sch == sc.sch {
 			return p
 		}

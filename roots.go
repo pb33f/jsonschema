@@ -237,7 +237,13 @@ func (rr *roots) addSubschema(r *root, ptr jsonPointer) error {
 func (rr *roots) validate(r *root, v any, ptr jsonPointer) error {
 	dialect := r.resource(ptr).dialect
 	meta := dialect.getSchema(rr.assertVocabs, rr.vocabularies)
-	if err := meta.validate(v, rr.regexpEngine, meta, r.resources, rr.assertVocabs, rr.vocabularies); err != nil {
+	opts := &metaOptions{
+		regexpEngine: rr.regexpEngine,
+		resources:    r.resources,
+		assertVocabs: rr.assertVocabs,
+		vocabularies: rr.vocabularies,
+	}
+	if err := meta.validate(v, meta, opts); err != nil {
 		up := urlPtr{r.url, ptr}
 		return &SchemaValidationError{URL: up.String(), Err: err}
 	}
