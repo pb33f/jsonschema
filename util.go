@@ -304,16 +304,21 @@ func equals(v1, v2 any) (bool, ErrorKind) {
 		if !ok || len(v1) != len(v2) {
 			return false, nil
 		}
+		// A different key or value proves inequality even if a different
+		// member cannot be compared. Map iteration order must not decide it.
+		var pending ErrorKind
 		for k, val1 := range v1 {
 			val2, ok := v2[k]
 			if !ok {
 				return false, nil
 			}
-			if ok, k := equals(val1, val2); !ok || k != nil {
-				return ok, k
+			if equal, err := equals(val1, val2); err != nil {
+				pending = err
+			} else if !equal {
+				return false, nil
 			}
 		}
-		return true, nil
+		return pending == nil, pending
 	case []any:
 		v2, ok := v2.([]any)
 		if !ok || len(v1) != len(v2) {
@@ -353,7 +358,13 @@ func equals(v1, v2 any) (bool, ErrorKind) {
 
 func duplicates(arr []any) (int, int, ErrorKind) {
 	if len(arr) <= 20 {
-		for i := 1; i < len(arr); i++ {
+		for i, item := range arr {
+			// Hash containers and potentially unrepresentable numbers in full.
+			// A short-circuited comparison could miss a large exponent.
+			switch item.(type) {
+			case map[string]any, []any, json.Number, float32, float64:
+				return hashedDuplicates(arr)
+			}
 			for j := 0; j < i; j++ {
 				if ok, k := equals(arr[i], arr[j]); ok || k != nil {
 					return j, i, k
@@ -363,6 +374,10 @@ func duplicates(arr []any) (int, int, ErrorKind) {
 		return -1, -1, nil
 	}
 
+	return hashedDuplicates(arr)
+}
+
+func hashedDuplicates(arr []any) (int, int, ErrorKind) {
 	m := make(map[uint64][]int)
 	h := new(maphash.Hash)
 	for i, item := range arr {

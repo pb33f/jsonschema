@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"hash/maphash"
 	"testing"
+
+	"github.com/pb33f/jsonschema/v6/kind"
 )
 
 func TestQuote(t *testing.T) {
@@ -74,6 +76,7 @@ func TestEquals(t *testing.T) {
 		{1.0, 1, true},
 		{-1.0, -1, true},
 		{json.Number("1"), "1", false},
+		{map[string]any{"n": json.Number("1e9999999"), "id": "A"}, map[string]any{"n": 0, "id": "B"}, false},
 	}
 	for _, test := range tests {
 		got, k := equals(test.v1, test.v2)
@@ -83,6 +86,16 @@ func TestEquals(t *testing.T) {
 		}
 		if got != test.want {
 			t.Errorf("equals(%v, %v): got %v, want %v", test.v1, test.v2, got, test.want)
+		}
+	}
+}
+
+func TestEqualsLargeNumber(t *testing.T) {
+	large := json.Number("1e9999999")
+	for _, pair := range [][2]any{{0, large}, {large, 0}, {map[string]any{"n": large}, map[string]any{"n": 0}}} {
+		equal, err := equals(pair[0], pair[1])
+		if _, ok := err.(*kind.LargeNumber); !ok || equal {
+			t.Errorf("equals(%v, %v) = %v, %T, want false, LargeNumber", pair[0], pair[1], equal, err)
 		}
 	}
 }
