@@ -86,6 +86,22 @@
 			]
 		},
 		{
+			"description": "a failed numeric comparison cannot be inverted",
+			"schema": { "not": { "minimum": 1 } },
+			"tests": [
+				{"description": "unrepresentable positive value", "data": 1e9999999, "valid": false, "errors": ["number too large to parse"]},
+				{"description": "ordinary value below the minimum", "data": 0, "valid": true}
+			]
+		},
+		{
+			"description": "a failed numeric comparison in an if reference",
+			"compatibility": "7",
+			"schema": { "definitions": { "bound": { "minimum": 1 } }, "if": { "$ref": "#/definitions/bound" }, "then": false, "else": true },
+			"tests": [
+				{"description": "unrepresentable positive value", "data": 1e9999999, "valid": false, "errors": ["number too large to parse"]}
+			]
+		},
+		{
 			"description": "uniqueItems",
 			"schema": {
 				"uniqueItems": true

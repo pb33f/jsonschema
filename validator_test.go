@@ -134,3 +134,34 @@ func TestDepthLimitStopsTraversal(t *testing.T) {
 		})
 	}
 }
+
+func TestDepthLimitInNestedSchema(t *testing.T) {
+	leaf := compileForTest(t, `true`)
+	extension := extFunc(func(ctx *jsonschema.ValidatorContext, v any) {
+		ctx.AddErr(ctx.Validate(leaf, nil, make([]string, 10001)))
+	})
+	for _, test := range []struct {
+		name  string
+		value any
+	}{
+		{"propertyNames", map[string]any{"key": 1}},
+		{"contentSchema", "1"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			root := compileRegressionSchema(t, `{"not":{
+				"propertyNames":{"type":"string"},
+				"contentMediaType":"application/json","contentSchema":{"type":"integer"}
+			}}`)
+			root.Not.PropertyNames.Extensions = []jsonschema.SchemaExt{extension}
+			root.Not.ContentSchema.Extensions = []jsonschema.SchemaExt{extension}
+			var err *jsonschema.ValidationError
+			if !errors.As(root.Validate(test.value), &err) || len(err.Causes) != 1 {
+				t.Fatal("expected a depth error through not")
+			}
+			cause := err.Causes[0]
+			if _, ok := cause.ErrorKind.(*kind.DepthLimit); !ok || len(cause.InstanceLocation) != 10001 {
+				t.Fatalf("got %T at depth %d", cause.ErrorKind, len(cause.InstanceLocation))
+			}
+		})
+	}
+}

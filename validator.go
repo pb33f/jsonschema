@@ -66,7 +66,7 @@ type validator struct {
 	scp        *scope
 	uneval     *uneval
 	errors     []*ValidationError
-	limit      *ValidationError // a depth error ends this branch
+	limit      *ValidationError // a depth or numeric limit ends this branch
 	boolResult bool             // only validity is needed
 	meta       *Schema          // active metaschema, which can change across resources
 	opts       *metaOptions
@@ -74,8 +74,6 @@ type validator struct {
 
 func (vd *validator) validate() (*uneval, error) {
 	if vd.scp.depth > 10000 {
-		// A limit prevents a decision, even when a caller needs only a boolean.
-		vd.boolResult = false
 		return nil, vd.error(&kind.DepthLimit{})
 	}
 	s := vd.sch
@@ -338,11 +336,9 @@ func (vd *validator) objValidate(obj map[string]any) {
 		for pname := range obj {
 			sch, meta := vd.schemaFor(s.PropertyNames)
 			if err := sch.validate(pname, meta, vd.opts); err != nil {
-				verr := err.(*ValidationError)
-				verr.InstanceLocation = vd.instanceLocation()
-				verr.SchemaURL = s.PropertyNames.Location
-				verr.ErrorKind = &kind.PropertyNames{Property: pname}
-				vd.addErr(verr)
+				if vd.addNestedError(err, s.PropertyNames.Location, &kind.PropertyNames{Property: pname}) {
+					return
+				}
 			}
 		}
 	}
@@ -563,11 +559,7 @@ func (vd *validator) strValidate(str string) {
 	if deserialized != nil && s.ContentSchema != nil {
 		sch, meta := vd.schemaFor(s.ContentSchema)
 		if err = sch.validate(*deserialized, meta, vd.opts); err != nil {
-			verr := err.(*ValidationError)
-			verr.InstanceLocation = vd.instanceLocation()
-			verr.SchemaURL = s.Location
-			verr.ErrorKind = &kind.ContentSchema{}
-			vd.addErr(verr)
+			vd.addNestedError(err, s.Location, &kind.ContentSchema{})
 		}
 	}
 }
@@ -803,7 +795,7 @@ func (vd *validator) validateRef(sch *Schema, kw string) error {
 		verr := err.(*ValidationError)
 		// The limit already identifies the failing schema and full instance path.
 		// Wrapping it at each recursive reference would copy every path prefix.
-		if _, limit := verr.ErrorKind.(*kind.DepthLimit); limit {
+		if isValidationLimit(verr.ErrorKind) {
 			return verr
 		}
 		refErr := vd.error(&kind.Reference{Keyword: kw, URL: sch.Location})
@@ -877,8 +869,16 @@ func (vd *validator) instanceLocation() []string {
 	return path
 }
 
+func isValidationLimit(k ErrorKind) bool {
+	switch k.(type) {
+	case *kind.DepthLimit, *kind.LargeNumber:
+		return true
+	}
+	return false
+}
+
 func (vd *validator) error(kind ErrorKind) *ValidationError {
-	if vd.boolResult {
+	if vd.boolResult && !isValidationLimit(kind) {
 		return &ValidationError{}
 	}
 	return &ValidationError{
@@ -889,16 +889,14 @@ func (vd *validator) error(kind ErrorKind) *ValidationError {
 	}
 }
 
-// A depth error is terminal. Applicators must not invert it, hide it behind
-// a successful alternative, or copy the path into a wrapper at every level.
+// A validation limit prevents a decision. Applicators must not invert it
+// or copy the path into a wrapper at every level.
 func (vd *validator) stopOnLimit(err error) bool {
-	if err == nil {
+	verr, _ := err.(*ValidationError)
+	if verr == nil || !isValidationLimit(verr.ErrorKind) {
 		return false
 	}
-	if _, ok := err.(*ValidationError).ErrorKind.(*kind.DepthLimit); !ok {
-		return false
-	}
-	vd.limit = err.(*ValidationError)
+	vd.limit = verr
 	return true
 }
 
@@ -914,8 +912,21 @@ func (vd *validator) addErr(err error) bool {
 	return false
 }
 
+// Property names and decoded content start separate validations. Check the
+// cause before replacing their top-level schema wrapper with the keyword.
+func (vd *validator) addNestedError(err error, location string, k ErrorKind) bool {
+	verr := err.(*ValidationError)
+	if len(verr.Causes) == 1 && vd.stopOnLimit(verr.Causes[0]) {
+		return true
+	}
+	verr.InstanceLocation = vd.instanceLocation()
+	verr.SchemaURL = location
+	verr.ErrorKind = k
+	return vd.addErr(verr)
+}
+
 func (vd *validator) addError(kind ErrorKind) {
-	vd.errors = append(vd.errors, vd.error(kind))
+	vd.addErr(vd.error(kind))
 }
 
 func (vd *validator) addErrors(errors []*ValidationError, kind ErrorKind) {
