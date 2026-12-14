@@ -51,3 +51,35 @@ func TestDepthLimit(t *testing.T) {
 		t.Fatalf("unexpected schema %q at depth %d", cause.SchemaURL, len(cause.InstanceLocation))
 	}
 }
+
+// Give the schema two levels of remaining depth so every branch exercises
+// the real limit without building a separate 10,001-element tree per case.
+func TestDepthLimitThroughApplicators(t *testing.T) {
+	for _, test := range []struct{ name, schema string }{
+		{"not", `{"not":{"items":{"items":{"items":true}}}}`},
+		{"if", `{"if":{"items":{"items":{"items":true}}},"then":false,"else":true}`},
+		{"allOf", `{"items":{"allOf":[{"$ref":"#"}]}}`},
+		{"anyOf", `{"items":{"anyOf":[{"$ref":"#"},true]}}`},
+		{"oneOf", `{"oneOf":[true,{"items":{"items":{"items":true}}}]}`},
+		{"contains", `{"minContains":0,"contains":{"items":{"items":true}}}`},
+		{"siblings", `{"maxItems":0,"items":{"$ref":"#"}}`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			root := compileForTest(t, `{"type":"array"}`)
+			child := compileForTest(t, test.schema)
+			root.Extensions = []jsonschema.SchemaExt{extFunc(func(ctx *jsonschema.ValidatorContext, v any) {
+				if err := ctx.Validate(child, v, make([]string, 9998)); err != nil {
+					ctx.AddErrors([]*jsonschema.ValidationError{err.(*jsonschema.ValidationError)}, &kind.Group{})
+				}
+			})}
+			var err *jsonschema.ValidationError
+			if !errors.As(root.Validate([]any{[]any{[]any{0}}}), &err) || len(err.Causes) != 1 {
+				t.Fatal("expected one terminal error")
+			}
+			cause := err.Causes[0]
+			if _, ok := cause.ErrorKind.(*kind.DepthLimit); !ok || len(cause.InstanceLocation) != 10001 || len(cause.Causes) != 0 {
+				t.Fatalf("got %T at depth %d with %d causes", cause.ErrorKind, len(cause.InstanceLocation), len(cause.Causes))
+			}
+		})
+	}
+}

@@ -73,6 +73,8 @@ type validator struct {
 
 func (vd *validator) validate() (*uneval, error) {
 	if vd.scp.depth > 10000 {
+		// A limit prevents a decision, even when a caller needs only a boolean.
+		vd.boolResult = false
 		return nil, vd.error(&kind.DepthLimit{})
 	}
 	s := vd.sch
@@ -196,6 +198,9 @@ func (vd *validator) validate() (*uneval, error) {
 	case 1:
 		return nil, vd.errors[0]
 	default:
+		if limit := depthError(vd.errors); limit != nil {
+			return nil, limit
+		}
 		verr := vd.error(&kind.Group{})
 		verr.Causes = vd.errors
 		return nil, verr
@@ -433,6 +438,9 @@ func (vd *validator) arrValidate(arr []any) {
 
 		for i, item := range arr {
 			if err := vd.validateVal(s.Contains, item, strconv.Itoa(i)); err != nil {
+				if vd.stopOnLimit(err) {
+					return
+				}
 				errors = append(errors, err.(*ValidationError))
 			} else {
 				matched = append(matched, i)
@@ -593,7 +601,11 @@ func (vd *validator) condValidate() {
 
 	// not --
 	if s.Not != nil {
-		if vd.validateSelf(s.Not, "", true) == nil {
+		err := vd.validateSelf(s.Not, "", true)
+		if vd.stopOnLimit(err) {
+			return
+		}
+		if err == nil {
 			vd.addError(&kind.Not{})
 		}
 	}
@@ -603,6 +615,9 @@ func (vd *validator) condValidate() {
 		var errors []*ValidationError
 		for _, sch := range s.AllOf {
 			if err := vd.validateSelf(sch, "", false); err != nil {
+				if vd.stopOnLimit(err) {
+					return
+				}
 				errors = append(errors, err.(*ValidationError))
 				if vd.boolResult {
 					break
@@ -620,6 +635,9 @@ func (vd *validator) condValidate() {
 		var errors []*ValidationError
 		for _, sch := range s.AnyOf {
 			if err := vd.validateSelf(sch, "", false); err != nil {
+				if vd.stopOnLimit(err) {
+					return
+				}
 				errors = append(errors, err.(*ValidationError))
 			} else {
 				matched = true
@@ -640,6 +658,9 @@ func (vd *validator) condValidate() {
 		var errors []*ValidationError
 		for i, sch := range s.OneOf {
 			if err := vd.validateSelf(sch, "", matched != -1); err != nil {
+				if vd.stopOnLimit(err) {
+					return
+				}
 				if matched == -1 {
 					errors = append(errors, err.(*ValidationError))
 				}
@@ -659,7 +680,11 @@ func (vd *validator) condValidate() {
 
 	// if, then, else --
 	if s.If != nil {
-		if vd.validateSelf(s.If, "", true) == nil {
+		err := vd.validateSelf(s.If, "", true)
+		if vd.stopOnLimit(err) {
+			return
+		}
+		if err == nil {
 			if s.Then != nil {
 				vd.addErr(vd.validateSelf(s.Then, "", false))
 			}
@@ -839,6 +864,28 @@ func (vd *validator) error(kind ErrorKind) *ValidationError {
 		ErrorKind:        kind,
 		Causes:           nil,
 	}
+}
+
+// A depth error is terminal. Applicators must not invert it, hide it behind
+// a successful alternative, or copy the path into a wrapper at every level.
+func (vd *validator) stopOnLimit(err error) bool {
+	if err == nil {
+		return false
+	}
+	if _, ok := err.(*ValidationError).ErrorKind.(*kind.DepthLimit); !ok {
+		return false
+	}
+	vd.addErr(err)
+	return true
+}
+
+func depthError(errors []*ValidationError) *ValidationError {
+	for _, err := range errors {
+		if _, ok := err.ErrorKind.(*kind.DepthLimit); ok {
+			return err
+		}
+	}
+	return nil
 }
 
 func (vd *validator) addErr(err error) {

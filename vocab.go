@@ -126,6 +126,10 @@ func (ctx *ValidatorContext) AddError(k ErrorKind) {
 func (ctx *ValidatorContext) AddErrors(errors []*ValidationError, k ErrorKind) {
 	ctx.mu.Lock()
 	defer ctx.mu.Unlock()
+	if limit := depthError(errors); limit != nil {
+		ctx.vd.addErr(limit)
+		return
+	}
 	ctx.vd.addErrors(errors, k)
 }
 
