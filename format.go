@@ -655,8 +655,7 @@ func validateURITemplate(v any) error {
 		return nil
 	}
 
-	// Validate escapes before replacing expressions so a placeholder cannot
-	// complete a truncated escape such as %4{var}.
+	// Percent escapes must be complete within a literal or variable name.
 	validEscape := func(s string) bool {
 		if len(s) < 3 {
 			return false
@@ -721,7 +720,8 @@ func validateURITemplate(v any) error {
 		return nil
 	}
 
-	var url strings.Builder
+	// RFC 6570 section 2.1 allows literal brackets and expressions in
+	// positions such as the port. Only an expanded template is a URL.
 	open := -1
 	for i, ch := range s {
 		switch ch {
@@ -738,24 +738,21 @@ func validateURITemplate(v any) error {
 				return err
 			}
 			open = -1
-			url.WriteString("EXPR")
 		default:
 			if open == -1 {
-				if ch == ' ' || ch == '\x7f' {
+				if ch <= ' ' || unicode.IsControl(ch) || strings.ContainsRune("\"<>\\^\x60|", ch) {
 					return LocalizableError("invalid char %q in a literal", ch)
 				}
 				if ch == '%' && !validEscape(s[i:]) {
 					return LocalizableError("invalid percent escape in a literal")
 				}
-				url.WriteRune(ch)
 			}
 		}
 	}
 	if open >= 0 {
 		return LocalizableError("no matching closing brace")
 	}
-	_, err := parseURL(url.String())
-	return err
+	return nil
 }
 
 // see https://datatracker.ietf.org/doc/html/rfc3339#appendix-A
