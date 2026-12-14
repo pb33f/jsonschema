@@ -3,6 +3,7 @@ package jsonschema
 import (
 	"encoding/json"
 	"hash/maphash"
+	"math"
 	"testing"
 
 	"github.com/pb33f/jsonschema/v6/kind"
@@ -64,6 +65,19 @@ func TestUnescape(t *testing.T) {
 		}
 		if got != test.want {
 			t.Errorf("unescape(%q): got %q, want %q", test.input, got, test.want)
+		}
+	}
+}
+
+func TestIsInteger(t *testing.T) {
+	for _, v := range []any{uint64(math.MaxUint64), float32(-2), 42.0, json.Number("1.2e1")} {
+		if !isInteger(v) {
+			t.Errorf("%T(%v) must be an integer", v, v)
+		}
+	}
+	for _, v := range []any{float32(-0.25), 0.5, math.NaN(), math.Inf(1), float32(math.Inf(-1)), json.Number("1e-2"), nil} {
+		if isInteger(v) {
+			t.Errorf("%T(%v) must not be an integer", v, v)
 		}
 	}
 }

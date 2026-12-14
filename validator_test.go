@@ -47,6 +47,12 @@ func TestDepthLimit(t *testing.T) {
 	if _, ok := cause.ErrorKind.(*kind.DepthLimit); !ok {
 		t.Fatalf("expected depth limit, got %T", cause.ErrorKind)
 	}
+	out := err.BasicOutput()
+	if len(out.Errors) != 1 || out.Errors[0].KeywordLocation != "/items" ||
+		out.Errors[0].InstanceLocation != strings.Repeat("/0", 10001) ||
+		out.Errors[0].Error == nil || out.Errors[0].Error.String() != "depth limit exceeded" {
+		t.Fatal("basic output must identify the failing schema and the complete instance path")
+	}
 	if cause.SchemaURL != sch.Items2020.Location || len(cause.InstanceLocation) != 10001 {
 		t.Fatalf("unexpected schema %q at depth %d", cause.SchemaURL, len(cause.InstanceLocation))
 	}

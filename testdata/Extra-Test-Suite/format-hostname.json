@@ -15,6 +15,23 @@
 					"valid": true
 				}
 			]
+		},
+		{
+			"description": "reserved hostname labels",
+			"compatibility": "7",
+			"tags": [
+				"format-assertion"
+			],
+			"schema": {
+				"format": "hostname"
+			},
+			"tests": [
+				{
+					"description": "reserved prefix in a later label",
+					"data": "www.ab--cd.example",
+					"valid": false
+				}
+			]
 		}
 	]
 }
