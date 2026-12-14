@@ -66,8 +66,9 @@ type validator struct {
 	scp        *scope
 	uneval     *uneval
 	errors     []*ValidationError
-	boolResult bool    // only validity is needed
-	meta       *Schema // active metaschema, which can change across resources
+	limit      *ValidationError // a depth error ends this branch
+	boolResult bool             // only validity is needed
+	meta       *Schema          // active metaschema, which can change across resources
 	opts       *metaOptions
 }
 
@@ -163,8 +164,8 @@ func (vd *validator) validate() (*uneval, error) {
 		if s.DraftVersion < 2019 {
 			return vd.uneval, err
 		}
-		if err != nil {
-			vd.addErr(err)
+		if vd.addErr(err) {
+			return nil, err
 		}
 	}
 
@@ -181,29 +182,29 @@ func (vd *validator) validate() (*uneval, error) {
 	}
 
 	if len(vd.errors) == 0 || !vd.boolResult {
-		if s.DraftVersion >= 2019 {
+		if s.DraftVersion >= 2019 && vd.limit == nil {
 			vd.validateRefs()
 		}
-		vd.condValidate()
-
-		if len(s.Extensions) > 0 {
+		if vd.limit == nil {
+			vd.condValidate()
+		}
+		if len(s.Extensions) > 0 && vd.limit == nil {
 			vd.extValidate(v)
 		}
-
-		if s.DraftVersion >= 2019 {
+		if s.DraftVersion >= 2019 && vd.limit == nil {
 			vd.unevalValidate()
 		}
 	}
 
+	if vd.limit != nil {
+		return nil, vd.limit
+	}
 	switch len(vd.errors) {
 	case 0:
 		return vd.uneval, nil
 	case 1:
 		return nil, vd.errors[0]
 	default:
-		if limit := depthError(vd.errors); limit != nil {
-			return nil, limit
-		}
 		verr := vd.error(&kind.Group{})
 		verr.Causes = vd.errors
 		return nil, verr
@@ -222,6 +223,10 @@ func (vd *validator) extValidate(v any) {
 	extCtx.ctx.extensionState = &extCtx.state
 	for _, ext := range vd.sch.Extensions {
 		ext.Validate(&extCtx.ctx, v)
+		if extCtx.state.vd.limit != nil {
+			vd.limit = extCtx.state.vd.limit
+			return
+		}
 	}
 	vd.errors = extCtx.state.vd.errors
 }
@@ -263,7 +268,9 @@ func (vd *validator) objValidate(obj map[string]any) {
 					vd.addError(&kind.Dependency{Prop: pname, Missing: missing})
 				}
 			case *Schema:
-				vd.addErr(vd.validateSelf(dep, "", false))
+				if vd.addErr(vd.validateSelf(dep, "", false)) {
+					return
+				}
 			}
 		}
 	}
@@ -278,14 +285,18 @@ func (vd *validator) objValidate(obj map[string]any) {
 		// properties --
 		if sch, ok := s.Properties[pname]; ok {
 			evaluated = true
-			vd.addErr(vd.validateVal(sch, pvalue, pname))
+			if vd.addErr(vd.validateVal(sch, pvalue, pname)) {
+				return
+			}
 		}
 
 		// patternProperties --
 		for regex, sch := range s.PatternProperties {
 			if regex.MatchString(pname) {
 				evaluated = true
-				vd.addErr(vd.validateVal(sch, pvalue, pname))
+				if vd.addErr(vd.validateVal(sch, pvalue, pname)) {
+					return
+				}
 			}
 		}
 
@@ -302,7 +313,9 @@ func (vd *validator) objValidate(obj map[string]any) {
 					additionalPros = append(additionalPros, pname)
 				}
 			case *Schema:
-				vd.addErr(vd.validateVal(additional, pvalue, pname))
+				if vd.addErr(vd.validateVal(additional, pvalue, pname)) {
+					return
+				}
 			}
 		}
 
@@ -341,7 +354,9 @@ func (vd *validator) objValidate(obj map[string]any) {
 	// dependentSchemas --
 	for pname, sch := range s.DependentSchemas {
 		if _, ok := obj[pname]; ok {
-			vd.addErr(vd.validateSelf(sch, "", false))
+			if vd.addErr(vd.validateSelf(sch, "", false)) {
+				return
+			}
 		}
 	}
 
@@ -389,13 +404,17 @@ func (vd *validator) arrValidate(arr []any) {
 		switch items := s.Items.(type) {
 		case *Schema:
 			for i, item := range arr {
-				vd.addErr(vd.validateVal(items, item, strconv.Itoa(i)))
+				if vd.addErr(vd.validateVal(items, item, strconv.Itoa(i))) {
+					return
+				}
 			}
 			evaluated = len(arr)
 		case []*Schema:
 			min := minInt(len(arr), len(items))
 			for i, item := range arr[:min] {
-				vd.addErr(vd.validateVal(items[i], item, strconv.Itoa(i)))
+				if vd.addErr(vd.validateVal(items[i], item, strconv.Itoa(i))) {
+					return
+				}
 			}
 			evaluated = min
 		}
@@ -409,7 +428,9 @@ func (vd *validator) arrValidate(arr []any) {
 				}
 			case *Schema:
 				for i, item := range arr[evaluated:] {
-					vd.addErr(vd.validateVal(additional, item, strconv.Itoa(evaluated+i)))
+					if vd.addErr(vd.validateVal(additional, item, strconv.Itoa(evaluated+i))) {
+						return
+					}
 				}
 			}
 		}
@@ -418,13 +439,17 @@ func (vd *validator) arrValidate(arr []any) {
 
 		// prefixItems --
 		for i, item := range arr[:evaluated] {
-			vd.addErr(vd.validateVal(s.PrefixItems[i], item, strconv.Itoa(i)))
+			if vd.addErr(vd.validateVal(s.PrefixItems[i], item, strconv.Itoa(i))) {
+				return
+			}
 		}
 
 		// items2020 --
 		if s.Items2020 != nil {
 			for i, item := range arr[evaluated:] {
-				vd.addErr(vd.validateVal(s.Items2020, item, strconv.Itoa(evaluated+i)))
+				if vd.addErr(vd.validateVal(s.Items2020, item, strconv.Itoa(evaluated+i))) {
+					return
+				}
 			}
 		}
 	}
@@ -694,7 +719,9 @@ func (vd *validator) unevalValidate() {
 	if obj, ok := vd.v.(map[string]any); ok && s.UnevaluatedProperties != nil {
 		for pname := range vd.uneval.props {
 			if pvalue, ok := obj[pname]; ok {
-				vd.addErr(vd.validateVal(s.UnevaluatedProperties, pvalue, pname))
+				if vd.addErr(vd.validateVal(s.UnevaluatedProperties, pvalue, pname)) {
+					return
+				}
 			}
 		}
 		if vd.uneval.props != nil {
@@ -705,7 +732,9 @@ func (vd *validator) unevalValidate() {
 	// unevaluatedItems
 	if arr, ok := vd.v.([]any); ok && s.UnevaluatedItems != nil {
 		for i := range vd.uneval.items {
-			vd.addErr(vd.validateVal(s.UnevaluatedItems, arr[i], strconv.Itoa(i)))
+			if vd.addErr(vd.validateVal(s.UnevaluatedItems, arr[i], strconv.Itoa(i))) {
+				return
+			}
 		}
 		if vd.uneval.items != nil {
 			vd.uneval.items = nil
@@ -814,7 +843,9 @@ func (vd *validator) validateRefs() {
 		if sch.RecursiveAnchor {
 			sch = vd.resolveRecursiveAnchor(sch)
 		}
-		vd.addErr(vd.validateRef(sch, "$recursiveRef"))
+		if vd.addErr(vd.validateRef(sch, "$recursiveRef")) {
+			return
+		}
 	}
 
 	// $dynamicRef --
@@ -867,23 +898,20 @@ func (vd *validator) stopOnLimit(err error) bool {
 	if _, ok := err.(*ValidationError).ErrorKind.(*kind.DepthLimit); !ok {
 		return false
 	}
-	vd.addErr(err)
+	vd.limit = err.(*ValidationError)
 	return true
 }
 
-func depthError(errors []*ValidationError) *ValidationError {
-	for _, err := range errors {
-		if _, ok := err.ErrorKind.(*kind.DepthLimit); ok {
-			return err
-		}
+// addErr records a validation failure and reports whether traversal must stop.
+func (vd *validator) addErr(err error) bool {
+	if err == nil {
+		return false
 	}
-	return nil
-}
-
-func (vd *validator) addErr(err error) {
-	if err != nil {
-		vd.errors = append(vd.errors, err.(*ValidationError))
+	if vd.stopOnLimit(err) {
+		return true
 	}
+	vd.errors = append(vd.errors, err.(*ValidationError))
+	return false
 }
 
 func (vd *validator) addError(kind ErrorKind) {

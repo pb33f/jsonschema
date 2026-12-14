@@ -69,6 +69,7 @@ func TestDepthLimitThroughApplicators(t *testing.T) {
 		{"oneOf", `{"oneOf":[true,{"items":{"items":{"items":true}}}]}`},
 		{"contains", `{"minContains":0,"contains":{"items":{"items":true}}}`},
 		{"siblings", `{"maxItems":0,"items":{"$ref":"#"}}`},
+		{"additionalItems", `{"$schema":"http://json-schema.org/draft-07/schema#","items":[true],"additionalItems":{"items":{"items":true}}}`},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			root := compileForTest(t, `{"type":"array"}`)
@@ -79,12 +80,56 @@ func TestDepthLimitThroughApplicators(t *testing.T) {
 				}
 			})}
 			var err *jsonschema.ValidationError
-			if !errors.As(root.Validate([]any{[]any{[]any{0}}}), &err) || len(err.Causes) != 1 {
+			if !errors.As(root.Validate([]any{[]any{[]any{0}}, []any{[]any{1}}}), &err) || len(err.Causes) != 1 {
 				t.Fatal("expected one terminal error")
 			}
 			cause := err.Causes[0]
 			if _, ok := cause.ErrorKind.(*kind.DepthLimit); !ok || len(cause.InstanceLocation) != 10001 || len(cause.Causes) != 0 {
 				t.Fatalf("got %T at depth %d with %d causes", cause.ErrorKind, len(cause.InstanceLocation), len(cause.Causes))
+			}
+		})
+	}
+}
+
+func TestDepthLimitStopsTraversal(t *testing.T) {
+	const draft7 = `"$schema":"http://json-schema.org/draft-07/schema#",`
+	arr := []any{1, 2, 3}
+	obj := map[string]any{"a": 1, "b": 2}
+	for _, test := range []struct {
+		name, schema string
+		value        any
+	}{
+		{"items", `{"items":true}`, arr},
+		{"prefixItems", `{"prefixItems":[true,true]}`, arr},
+		{"draft7Items", `{` + draft7 + `"items":true}`, arr},
+		{"tuple", `{` + draft7 + `"items":[true,true]}`, arr},
+		{"unevaluatedItems", `{"unevaluatedItems":false}`, arr},
+		{"properties", `{"properties":{"a":true,"b":true}}`, obj},
+		{"pattern", `{"patternProperties":{"^":true}}`, obj},
+		{"additionalProperties", `{"additionalProperties":{}}`, obj},
+		{"unevaluatedProperties", `{"unevaluatedProperties":false}`, obj},
+		{"dependencies", `{` + draft7 + `"dependencies":{"a":{"properties":{"b":true}}}}`, obj},
+		{"dependentSchemas", `{"dependentSchemas":{"a":{"properties":{"b":true}}}}`, obj},
+		{"recursiveRef", `{"$schema":"https://json-schema.org/draft/2019-09/schema","$recursiveRef":"#/$defs/values","$defs":{"values":{"items":true}}}`, arr},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			root := compileForTest(t, `{"type":["array","object"]}`)
+			child := compileForTest(t, test.schema)
+			root.Extensions = []jsonschema.SchemaExt{
+				extFunc(func(ctx *jsonschema.ValidatorContext, v any) {
+					ctx.AddErr(ctx.Validate(child, v, make([]string, 10000)))
+				}),
+				extFunc(func(*jsonschema.ValidatorContext, any) {
+					t.Fatal("extension ran after depth limit")
+				}),
+			}
+			var err *jsonschema.ValidationError
+			if !errors.As(root.Validate(test.value), &err) || len(err.Causes) != 1 {
+				t.Fatal("expected one terminal error")
+			}
+			cause := err.Causes[0]
+			if _, ok := cause.ErrorKind.(*kind.DepthLimit); !ok || len(cause.InstanceLocation) != 10001 {
+				t.Fatalf("got %T at depth %d", cause.ErrorKind, len(cause.InstanceLocation))
 			}
 		})
 	}
