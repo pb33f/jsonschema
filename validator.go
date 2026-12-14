@@ -320,12 +320,7 @@ func (vd *validator) objValidate(obj map[string]any) {
 	// propertyNames --
 	if s.PropertyNames != nil {
 		for pname := range obj {
-			sch, meta := s.PropertyNames, vd.meta
-			res := vd.metaResource(sch)
-			if res != nil {
-				meta = res.dialect.getSchema(vd.opts.assertVocabs, vd.opts.vocabularies)
-				sch = meta
-			}
+			sch, meta := vd.schemaFor(s.PropertyNames)
 			if err := sch.validate(pname, meta, vd.opts); err != nil {
 				verr := err.(*ValidationError)
 				verr.InstanceLocation = vd.instanceLocation()
@@ -538,12 +533,7 @@ func (vd *validator) strValidate(str string) {
 	}
 
 	if deserialized != nil && s.ContentSchema != nil {
-		sch, meta := s.ContentSchema, vd.meta
-		res := vd.metaResource(sch)
-		if res != nil {
-			meta = res.dialect.getSchema(vd.opts.assertVocabs, vd.opts.vocabularies)
-			sch = meta
-		}
+		sch, meta := vd.schemaFor(s.ContentSchema)
 		if err = sch.validate(*deserialized, meta, vd.opts); err != nil {
 			verr := err.(*ValidationError)
 			verr.InstanceLocation = vd.instanceLocation()
@@ -757,21 +747,20 @@ func (vd *validator) validateVal(sch *Schema, v any, vtok string) error {
 	return err
 }
 
-func (vd *validator) metaResource(sch *Schema) *resource {
-	if sch != vd.meta {
-		return nil
+// During compilation a resource can select its own metaschema. Other
+// subschemas keep the current dialect.
+func (vd *validator) schemaFor(sch *Schema) (*Schema, *Schema) {
+	if sch == vd.meta {
+		if res := vd.opts.resources[jsonPointer(jsonPtr(vd.instanceLocation()))]; res != nil {
+			meta := res.dialect.getSchema(vd.opts.assertVocabs, vd.opts.vocabularies)
+			return meta, meta
+		}
 	}
-	return vd.opts.resources[jsonPointer(jsonPtr(vd.instanceLocation()))]
+	return sch, vd.meta
 }
 
 func (vd *validator) handleMeta() {
-	res := vd.metaResource(vd.sch)
-	if res == nil {
-		return
-	}
-	sch := res.dialect.getSchema(vd.opts.assertVocabs, vd.opts.vocabularies)
-	vd.meta = sch
-	vd.sch = sch
+	vd.sch, vd.meta = vd.schemaFor(vd.sch)
 }
 
 // reference validation --
