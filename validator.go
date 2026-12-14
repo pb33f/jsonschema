@@ -452,11 +452,15 @@ func (vd *validator) arrValidate(arr []any) {
 
 	// contains --
 	if s.Contains != nil {
+		var pending pendingNumbers
 		var errors []*ValidationError
 		var matched []int
 
 		for i, item := range arr {
 			if err := vd.validateVal(s.Contains, item, strconv.Itoa(i)); err != nil {
+				if pending.record(err) {
+					continue
+				}
 				if vd.stopOnLimit(err) {
 					return
 				}
@@ -466,6 +470,20 @@ func (vd *validator) arrValidate(arr []any) {
 				if s.DraftVersion >= 2020 {
 					delete(vd.uneval.items, i)
 				}
+			}
+		}
+
+		// Unknown matches matter only if they could cross a count boundary.
+		if pending.err != nil {
+			minimum := 1
+			if s.MinContains != nil {
+				minimum = *s.MinContains
+			}
+			known, possible := len(matched), len(matched)+pending.count
+			if (known < minimum && possible >= minimum) ||
+				(s.MaxContains != nil && known <= *s.MaxContains && possible > *s.MaxContains) {
+				vd.limit = pending.err
+				return
 			}
 		}
 
@@ -622,9 +640,13 @@ func (vd *validator) condValidate() {
 
 	// allOf --
 	if len(s.AllOf) > 0 {
+		var pending pendingNumbers
 		var errors []*ValidationError
 		for _, sch := range s.AllOf {
 			if err := vd.validateSelf(sch, "", false); err != nil {
+				if pending.record(err) {
+					continue
+				}
 				if vd.stopOnLimit(err) {
 					return
 				}
@@ -636,15 +658,22 @@ func (vd *validator) condValidate() {
 		}
 		if len(errors) != 0 {
 			vd.addErrors(errors, &kind.AllOf{})
+		} else if pending.err != nil {
+			vd.limit = pending.err
+			return
 		}
 	}
 
 	// anyOf
 	if len(s.AnyOf) > 0 {
 		var matched bool
+		var pending pendingNumbers
 		var errors []*ValidationError
 		for _, sch := range s.AnyOf {
 			if err := vd.validateSelf(sch, "", false); err != nil {
+				if pending.record(err) {
+					continue
+				}
 				if vd.stopOnLimit(err) {
 					return
 				}
@@ -658,6 +687,10 @@ func (vd *validator) condValidate() {
 			}
 		}
 		if !matched {
+			if pending.err != nil {
+				vd.limit = pending.err
+				return
+			}
 			vd.addErrors(errors, &kind.AnyOf{})
 		}
 	}
@@ -665,9 +698,13 @@ func (vd *validator) condValidate() {
 	// oneOf
 	if len(s.OneOf) > 0 {
 		var matched = -1
+		var pending pendingNumbers
 		var errors []*ValidationError
 		for i, sch := range s.OneOf {
 			if err := vd.validateSelf(sch, "", matched != -1); err != nil {
+				if pending.record(err) {
+					continue
+				}
 				if vd.stopOnLimit(err) {
 					return
 				}
@@ -678,10 +715,16 @@ func (vd *validator) condValidate() {
 				if matched == -1 {
 					matched = i
 				} else {
+					// Two known matches already rule out exactly one.
+					pending.err = nil
 					vd.addError(&kind.OneOf{Subschemas: []int{matched, i}})
 					break
 				}
 			}
+		}
+		if pending.err != nil {
+			vd.limit = pending.err
+			return
 		}
 		if matched == -1 {
 			vd.addErrors(errors, &kind.OneOf{Subschemas: nil})
@@ -867,6 +910,23 @@ func (vd *validator) instanceLocation() []string {
 		copy(path[end:], part.vloc)
 	}
 	return path
+}
+
+// Some applicators can decide their result even if a numeric comparison
+// failed. Keep those failures separate from definite mismatches.
+type pendingNumbers struct {
+	err   *ValidationError
+	count int
+}
+
+func (p *pendingNumbers) record(err error) bool {
+	verr := err.(*ValidationError)
+	if _, ok := verr.ErrorKind.(*kind.LargeNumber); !ok {
+		return false
+	}
+	p.err = verr
+	p.count++
+	return true
 }
 
 func isValidationLimit(k ErrorKind) bool {

@@ -1,6 +1,7 @@
 package jsonschema_test
 
 import (
+	"encoding/json"
 	"errors"
 	"math"
 	"strings"
@@ -163,5 +164,40 @@ func TestDepthLimitInNestedSchema(t *testing.T) {
 				t.Fatalf("got %T at depth %d", cause.ErrorKind, len(cause.InstanceLocation))
 			}
 		})
+	}
+}
+
+func TestLargeNumberAlternatives(t *testing.T) {
+	huge := json.Number("1e9999999")
+	for _, test := range []struct {
+		schema string
+		value  any
+		valid  bool
+	}{
+		{`{"anyOf":[{"minimum":1},true]}`, huge, true},
+		{`{"anyOf":[true,{"minimum":1}]}`, huge, true},
+		{`{"not":{"anyOf":[{"minimum":1},false]}}`, huge, false},
+		{`{"not":{"allOf":[{"minimum":1},false]}}`, huge, true},
+		{`{"not":{"allOf":[{"minimum":1},true]}}`, huge, false},
+		{`{"not":{"oneOf":[{"minimum":1},true,true]}}`, huge, true},
+		{`{"oneOf":[true,{"minimum":1}]}`, huge, false},
+		{`{"contains":{"minimum":1}}`, []any{huge, 2}, true},
+		{`{"not":{"contains":{"minimum":1}}}`, []any{huge, 0}, false},
+		{`{"contains":{"minimum":1},"maxContains":1}`, []any{huge, 2}, false},
+		{`{"not":{"contains":{"minimum":1},"minContains":3}}`, []any{huge, 2}, true},
+	} {
+		err := compileForTest(t, test.schema).Validate(test.value)
+		if test.valid {
+			if err != nil {
+				t.Errorf("%s: %v", test.schema, err)
+			}
+			continue
+		}
+		var verr *jsonschema.ValidationError
+		if !errors.As(err, &verr) || len(verr.Causes) != 1 {
+			t.Errorf("%s: expected a numeric limit", test.schema)
+		} else if _, ok := verr.Causes[0].ErrorKind.(*kind.LargeNumber); !ok {
+			t.Errorf("%s: got %T, want LargeNumber", test.schema, verr.Causes[0].ErrorKind)
+		}
 	}
 }
